@@ -1,0 +1,43 @@
+# Environment & secrets
+.env
+*.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Logs
+*.log
+trading_bot.log
+dashboard.log
+
+# Runtime state
+bot.pid
+dashboard.pid
+
+# Performance data (generated at runtime, not source)
+performance/trades.json
+performance/weights.json
+
+# Alert log (generated at runtime)
+alerts/alerts_log.json
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+*.swp

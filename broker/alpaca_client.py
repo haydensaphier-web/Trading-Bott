@@ -1,0 +1,60 @@
+from alpaca.trading.client import TradingClient
+from alpaca.trading.requests import GetPortfolioHistoryRequest
+from config import config
+from utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+
+class AlpacaClient:
+    def __init__(self):
+        self._client = TradingClient(
+            api_key=config.ALPACA_API_KEY,
+            secret_key=config.ALPACA_SECRET_KEY,
+            paper=True,
+        )
+
+    def get_account(self):
+        return self._client.get_account()
+
+    def get_buying_power(self) -> float:
+        account = self.get_account()
+        return float(account.buying_power)
+
+    def get_portfolio_value(self) -> float:
+        account = self.get_account()
+        return float(account.portfolio_value)
+
+    def get_open_positions(self) -> list:
+        return self._client.get_all_positions()
+
+    def get_open_position_count(self) -> int:
+        return len(self.get_open_positions())
+
+    def place_option_order(
+        self,
+        symbol: str,
+        qty: int,
+        side: str,
+        order_type: str = "market",
+        time_in_force: str = "day",
+    ):
+        from alpaca.trading.requests import MarketOrderRequest, LimitOrderRequest
+        from alpaca.trading.enums import OrderSide, TimeInForce
+
+        side_enum = OrderSide.BUY if side.lower() == "buy" else OrderSide.SELL
+        tif_enum = TimeInForce.DAY if time_in_force == "day" else TimeInForce.GTC
+
+        request = MarketOrderRequest(
+            symbol=symbol,
+            qty=qty,
+            side=side_enum,
+            time_in_force=tif_enum,
+        )
+        order = self._client.submit_order(request)
+        logger.info(f"Order placed: {symbol} {side} {qty} @ market | id={order.id}")
+        return order
+
+    def close_position(self, symbol: str):
+        self._client.close_position(symbol)
+        logger.info(f"Closed position: {symbol}")
