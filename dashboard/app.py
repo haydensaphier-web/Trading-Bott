@@ -10,8 +10,9 @@ Stop:    kill $(cat dashboard.pid)
 
 import json
 import os
+import re
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 # Make bot modules importable
@@ -31,20 +32,20 @@ app            = Flask(__name__)
 app.secret_key = SECRET_KEY
 
 C = {
-    "bg":     "#0f172a",
-    "card":   "#1e293b",
-    "card2":  "#263148",
-    "border": "#334155",
-    "text":   "#e2e8f0",
-    "muted":  "#94a3b8",
-    "green":  "#22c55e",
-    "red":    "#ef4444",
-    "orange": "#f97316",
-    "yellow": "#eab308",
-    "blue":   "#3b82f6",
-    "purple": "#a855f7",
-    "white":  "#ffffff",
-    "accent": "#38bdf8",
+    "bg":     "#0b0e11",
+    "card":   "#131720",
+    "card2":  "#1a1f2e",
+    "border": "#1e2636",
+    "text":   "#c8ccd4",
+    "muted":  "#5d6577",
+    "green":  "#00d26a",
+    "red":    "#ff4757",
+    "orange": "#ff9f43",
+    "yellow": "#feca57",
+    "blue":   "#4da6ff",
+    "purple": "#a55eea",
+    "white":  "#eef0f4",
+    "accent": "#00d26a",
 }
 
 
@@ -77,10 +78,11 @@ def logout():
 def dashboard():
     if not _logged_in():
         return redirect(url_for("login"))
-    alerts = _load_alerts()
-    live   = _get_live_stats()
-    now    = datetime.now(ET)
-    return _render_page(alerts, now, live)
+    alerts    = _load_alerts()
+    live      = _get_live_stats()
+    positions = _get_positions_detail()
+    now       = datetime.now(ET)
+    return _render_page(alerts, now, live, positions)
 
 
 @app.route("/api/alerts")
@@ -95,6 +97,13 @@ def api_account():
     if not _logged_in():
         return {"error": "unauthorized"}, 401
     return json.dumps(_get_live_stats(), default=str), 200, {"Content-Type": "application/json"}
+
+
+@app.route("/api/positions")
+def api_positions():
+    if not _logged_in():
+        return {"error": "unauthorized"}, 401
+    return json.dumps(_get_positions_detail(), default=str), 200, {"Content-Type": "application/json"}
 
 
 # ── Live account data ──────────────────────────────────────────────────────────
@@ -156,6 +165,92 @@ def _get_live_stats() -> dict:
         return {"error": str(e), "portfolio_value": None}
 
 
+# ── OCC symbol parser ──────────────────────────────────────────────────────────
+
+def _parse_occ_symbol(symbol: str) -> dict:
+    """Parse OCC option symbol e.g. AVGO260311C00350000 → dict of fields."""
+    m = re.match(r'^([A-Z]+)(\d{2})(\d{2})(\d{2})([CP])(\d{8})$', symbol)
+    if not m:
+        return {}
+    ticker, yy, mm, dd, opt_type, strike_raw = m.groups()
+    expiry = f"20{yy}-{mm}-{dd}"
+    strike = int(strike_raw) / 1000
+    try:
+        exp_date = date(int(f"20{yy}"), int(mm), int(dd))
+        dte = (exp_date - date.today()).days
+    except Exception:
+        dte = None
+    return {"ticker": ticker, "expiry": expiry, "opt_type": opt_type, "strike": strike, "dte": dte}
+
+
+# ── Open positions detail ───────────────────────────────────────────────────────
+
+TRADES_FILE = os.path.join(os.path.dirname(__file__), "..", "performance", "trades.json")
+
+
+def _load_trades() -> list:
+    if not os.path.exists(TRADES_FILE):
+        return []
+    try:
+        with open(TRADES_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return []
+
+
+def _get_positions_detail() -> list:
+    """Return enriched open positions: Alpaca live data + parsed OCC + trades.json metadata."""
+    try:
+        from broker.alpaca_client import AlpacaClient
+        positions = AlpacaClient().get_open_positions()
+    except Exception as e:
+        return [{"error": str(e)}]
+
+    trades_index = {t["option_symbol"]: t for t in _load_trades() if "option_symbol" in t}
+
+    result = []
+    for p in positions:
+        sym    = p.symbol
+        parsed = _parse_occ_symbol(sym)
+        trade  = trades_index.get(sym, {})
+
+        current_price = float(p.current_price)
+        avg_entry     = float(p.avg_entry_price)
+        qty           = int(float(p.qty))
+        cost_basis    = float(p.cost_basis)
+        market_value  = float(p.market_value)
+        unreal_pl     = float(p.unrealized_pl)
+        unreal_plpc   = float(p.unrealized_plpc)
+        change_today  = float(p.change_today)
+        lastday_price = float(p.lastday_price)
+
+        result.append({
+            "symbol":          sym,
+            "ticker":          parsed.get("ticker", sym),
+            "opt_type":        parsed.get("opt_type", "?"),
+            "strike":          parsed.get("strike"),
+            "expiry":          parsed.get("expiry"),
+            "dte":             parsed.get("dte"),
+            "contracts":       qty,
+            "entry_price":     avg_entry,
+            "current_price":   current_price,
+            "lastday_price":   lastday_price,
+            "cost_basis":      cost_basis,
+            "market_value":    market_value,
+            "unrealized_pl":   unreal_pl,
+            "unrealized_plpc": unreal_plpc,
+            "change_today":    change_today,
+            "open_date":       trade.get("open_date"),
+            "action":          trade.get("action", ""),
+            "entry_delta":     trade.get("delta"),
+            "entry_theta":     trade.get("theta"),
+            "entry_gamma":     trade.get("gamma"),
+            "entry_vega":      trade.get("vega"),
+            "bull_bear_score": trade.get("bull_bear_score"),
+        })
+    return result
+
+
 # ── Alert log ──────────────────────────────────────────────────────────────────
 
 def _load_alerts() -> list:
@@ -175,56 +270,48 @@ _LOGIN_PAGE = """<!DOCTYPE html>
 <html><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
 <title>Trading Bot</title>
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <style>
 * { box-sizing: border-box; margin: 0; padding: 0; }
-html, body { height: 100%; background: {{ C.bg }}; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; display: flex; align-items: center; justify-content: center; }
-body::before { content: ''; position: fixed; inset: 0; background-image: linear-gradient({{ C.border }}44 1px, transparent 1px), linear-gradient(90deg, {{ C.border }}44 1px, transparent 1px); background-size: 40px 40px; mask-image: radial-gradient(ellipse 80% 80% at 50% 50%, black 40%, transparent 100%); pointer-events: none; }
-body::after { content: ''; position: fixed; width: 600px; height: 600px; background: radial-gradient(circle, {{ C.accent }}18 0%, transparent 70%); top: 50%; left: 50%; transform: translate(-50%, -50%); pointer-events: none; }
-.card { position: relative; z-index: 1; background: {{ C.card }}; border: 1px solid {{ C.border }}; border-radius: 20px; padding: 44px 40px 40px; width: 100%; max-width: 400px; box-shadow: 0 25px 60px #00000060; }
-.logo { text-align: center; margin-bottom: 28px; }
-.logo-icon { display: inline-flex; align-items: center; justify-content: center; width: 64px; height: 64px; border-radius: 18px; background: linear-gradient(135deg, {{ C.accent }}22, {{ C.blue }}22); border: 1px solid {{ C.accent }}55; font-size: 28px; margin-bottom: 16px; }
-.logo-title { font-size: 22px; font-weight: 800; color: {{ C.white }}; letter-spacing: -0.5px; }
-.logo-sub { font-size: 13px; color: {{ C.muted }}; margin-top: 4px; }
-.ticks { display: flex; gap: 10px; justify-content: center; margin-bottom: 28px; flex-wrap: wrap; }
-.tick { font-size: 11px; font-weight: 700; font-family: monospace; padding: 3px 10px; border-radius: 6px; }
-.tg { color: {{ C.green }}; background: {{ C.green }}18; border: 1px solid {{ C.green }}44; }
-.tr { color: {{ C.red }};   background: {{ C.red }}18;   border: 1px solid {{ C.red }}44; }
-label { display: block; font-size: 11px; font-weight: 700; letter-spacing: 1px; color: {{ C.muted }}; margin-bottom: 8px; margin-top: 18px; }
-input { width: 100%; background: {{ C.bg }}; border: 1px solid {{ C.border }}; border-radius: 10px; padding: 12px 16px; color: {{ C.white }}; font-size: 15px; outline: none; transition: border-color 0.2s, box-shadow 0.2s; }
-input:focus { border-color: {{ C.accent }}; box-shadow: 0 0 0 3px {{ C.accent }}22; }
-input::placeholder { color: {{ C.border }}; }
-.error { margin-top: 14px; padding: 10px 14px; background: {{ C.red }}18; border: 1px solid {{ C.red }}44; border-radius: 8px; color: {{ C.red }}; font-size: 13px; text-align: center; }
-button { width: 100%; margin-top: 24px; padding: 14px; background: linear-gradient(135deg, {{ C.accent }}, {{ C.blue }}); border: none; border-radius: 10px; color: {{ C.bg }}; font-size: 15px; font-weight: 800; cursor: pointer; transition: opacity 0.2s, transform 0.1s; }
-button:hover { opacity: 0.9; transform: translateY(-1px); }
-.footer { text-align: center; margin-top: 24px; font-size: 11px; color: {{ C.muted }}; line-height: 1.7; }
+html, body { height: 100%; background: {{ C.bg }}; font-family: 'Plus Jakarta Sans', system-ui, sans-serif; display: flex; align-items: center; justify-content: center; -webkit-font-smoothing: antialiased; }
+.card { position: relative; z-index: 1; background: {{ C.card }}; border: 1px solid {{ C.border }}; border-radius: 20px; padding: 40px 36px 36px; width: 100%; max-width: 400px; }
+.logo { display: flex; align-items: center; gap: 14px; margin-bottom: 28px; }
+.logo-icon { width: 48px; height: 48px; border-radius: 50%; background: {{ C.green }}; display: flex; align-items: center; justify-content: center; font-size: 22px; flex-shrink: 0; }
+.logo-text h1 { font-size: 20px; font-weight: 800; color: {{ C.white }}; }
+.logo-text p { font-size: 12px; color: {{ C.muted }}; margin-top: 2px; }
+label { display: block; font-size: 12px; font-weight: 600; color: {{ C.muted }}; margin-bottom: 6px; margin-top: 20px; }
+input { width: 100%; background: {{ C.bg }}; border: 1px solid {{ C.border }}; border-radius: 12px; padding: 13px 16px; color: {{ C.white }}; font-size: 14px; font-family: inherit; font-weight: 500; outline: none; transition: border-color 0.2s; }
+input:focus { border-color: {{ C.green }}; }
+input::placeholder { color: {{ C.muted }}60; }
+.error { margin-top: 16px; padding: 12px 16px; background: {{ C.red }}12; border: 1px solid {{ C.red }}25; border-radius: 12px; color: {{ C.red }}; font-size: 13px; font-weight: 600; text-align: center; }
+button { width: 100%; margin-top: 24px; padding: 14px; background: {{ C.green }}; border: none; border-radius: 12px; color: {{ C.bg }}; font-size: 14px; font-weight: 700; font-family: inherit; cursor: pointer; transition: opacity 0.15s, transform 0.1s; }
+button:hover { opacity: 0.9; }
+button:active { transform: scale(0.985); }
+.footer { text-align: center; margin-top: 28px; font-size: 11px; color: {{ C.muted }}50; line-height: 1.8; }
 </style></head><body>
 <div class="card">
   <div class="logo">
     <div class="logo-icon">📈</div>
-    <div class="logo-title">Trading Bot</div>
-    <div class="logo-sub">Options Intelligence Platform</div>
-  </div>
-  <div class="ticks">
-    <span class="tick tg">SPY +0.42%</span>
-    <span class="tick tr">QQQ -0.18%</span>
-    <span class="tick tg">AAPL +1.2%</span>
-    <span class="tick tr">TSLA -2.1%</span>
+    <div class="logo-text">
+      <h1>Welcome back</h1>
+      <p>Sign in to your trading dashboard</p>
+    </div>
   </div>
   <form method="POST">
-    <label>USERNAME</label>
+    <label>Username</label>
     <input type="text" name="username" placeholder="Enter username" autofocus autocomplete="off">
-    <label>PASSWORD</label>
+    <label>Password</label>
     <input type="password" name="password" placeholder="Enter password">
     {% if error %}<div class="error">{{ error }}</div>{% endif %}
-    <button type="submit">SIGN IN &nbsp;→</button>
+    <button type="submit">Sign In</button>
   </form>
-  <div class="footer">Paper Trading Only &nbsp;·&nbsp; Not Financial Advice<br>Powered by Claude + Alpaca</div>
+  <div class="footer">Paper Trading &middot; Not Financial Advice<br>Powered by Claude + Alpaca</div>
 </div></body></html>"""
 
 
 # ── Dashboard render ───────────────────────────────────────────────────────────
 
-def _render_page(alerts: list, now: datetime, live: dict) -> str:
+def _render_page(alerts: list, now: datetime, live: dict, positions: list) -> str:
     alert_html = "".join(_render_alert(a) for a in alerts) if alerts else (
         f'<div class="empty">No alerts yet — bot will populate this page on the next scan.</div>'
     )
@@ -233,98 +320,289 @@ def _render_page(alerts: list, now: datetime, live: dict) -> str:
 <html><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
 <meta http-equiv="refresh" content="30">
-<title>Trading Bot Dashboard</title>
+<title>Trading Bot</title>
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
 <style>
 * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-body {{ background:{C['bg']}; color:{C['text']}; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; }}
-.wrap {{ max-width:760px; margin:0 auto; padding:24px 16px; }}
+body {{ background:{C['bg']}; color:{C['text']}; font-family:'Plus Jakarta Sans',system-ui,sans-serif; font-size:14px; -webkit-font-smoothing:antialiased; }}
+.wrap {{ max-width:820px; margin:0 auto; padding:20px 16px 48px; }}
+@media(min-width:640px) {{ .wrap {{ padding:24px 28px 48px; }} }}
 
-/* Header */
-.hdr {{ background:linear-gradient(135deg,{C['card']},{C['card2']}); border:1px solid {C['border']}; border-radius:14px; padding:22px 24px; margin-bottom:16px; display:flex; justify-content:space-between; align-items:center; }}
-.hdr-title {{ font-size:22px; font-weight:800; color:{C['white']}; }}
-.hdr-sub {{ color:{C['muted']}; font-size:13px; margin-top:3px; }}
-.hdr-right {{ display:flex; flex-direction:column; align-items:flex-end; gap:8px; }}
-.badge {{ border-radius:20px; padding:4px 14px; font-size:12px; font-weight:700; border:1px solid; white-space:nowrap; }}
-.logout {{ color:{C['muted']}; font-size:11px; text-decoration:none; }}
-.logout:hover {{ color:{C['accent']}; }}
+/* Top bar */
+.topbar {{ display:flex; justify-content:space-between; align-items:center; padding-bottom:24px; }}
+.topbar-left {{ display:flex; align-items:center; gap:12px; }}
+.topbar-logo {{ width:32px; height:32px; border-radius:50%; background:{C['green']}; display:flex; align-items:center; justify-content:center; font-size:16px; flex-shrink:0; }}
+.topbar-brand {{ font-size:16px; font-weight:800; color:{C['white']}; }}
+.topbar-right {{ display:flex; align-items:center; gap:16px; }}
+.topbar-time {{ font-size:12px; color:{C['muted']}; }}
+.live-pill {{ display:inline-flex; align-items:center; gap:6px; font-size:11px; font-weight:700; color:{C['green']}; background:{C['green']}12; padding:4px 12px 4px 10px; border-radius:100px; }}
+.live-pill::before {{ content:''; width:6px; height:6px; border-radius:50%; background:{C['green']}; animation:blink 2s ease-in-out infinite; }}
+@keyframes blink {{ 0%,100% {{ opacity:1; }} 50% {{ opacity:.25; }} }}
+.badge {{ border-radius:100px; padding:3px 12px; font-size:10px; font-weight:700; white-space:nowrap; }}
+.logout {{ color:{C['muted']}; font-size:12px; text-decoration:none; transition:color 0.15s; }}
+.logout:hover {{ color:{C['text']}; }}
 
-/* Live stats bar */
-.stats-bar {{ display:grid; grid-template-columns:repeat(2,1fr); gap:10px; margin-bottom:16px; }}
+/* Stats bar */
+.stats-bar {{ display:grid; grid-template-columns:repeat(2,1fr); gap:10px; margin-bottom:20px; }}
 @media(min-width:560px) {{ .stats-bar {{ grid-template-columns:repeat(4,1fr); }} }}
-.stat-tile {{ background:{C['card']}; border:1px solid {C['border']}; border-radius:12px; padding:16px; }}
-.stat-label {{ font-size:10px; font-weight:700; letter-spacing:1px; color:{C['muted']}; margin-bottom:6px; }}
-.stat-big {{ font-size:22px; font-weight:800; line-height:1.1; }}
-.stat-sub {{ font-size:11px; color:{C['muted']}; margin-top:3px; }}
+.stat-tile {{ background:{C['card']}; border:1px solid {C['border']}; border-radius:16px; padding:18px 20px; }}
+.stat-label {{ font-size:11px; font-weight:600; color:{C['muted']}; margin-bottom:8px; }}
+.stat-big {{ font-size:22px; font-weight:800; line-height:1.1; letter-spacing:-0.3px; font-feature-settings:'tnum'; }}
+.stat-sub {{ font-size:11px; color:{C['muted']}; margin-top:6px; font-weight:500; }}
 
 /* Open positions detail */
-.open-pos {{ background:{C['bg']}; border-radius:8px; padding:10px; margin-top:10px; }}
-.open-pos-row {{ display:flex; justify-content:space-between; padding:4px 0; font-size:12px; border-bottom:1px solid {C['border']}; }}
+.open-pos {{ background:{C['bg']}; border-radius:10px; padding:10px; margin-top:10px; }}
+.open-pos-row {{ display:flex; justify-content:space-between; padding:5px 0; font-size:12px; border-bottom:1px solid {C['border']}60; }}
 .open-pos-row:last-child {{ border-bottom:none; }}
 
 /* Alert cards */
-.card {{ background:{C['card']}; border:1px solid {C['border']}; border-radius:12px; padding:20px; margin-bottom:14px; }}
+.card {{ background:{C['card']}; border:1px solid {C['border']}; border-radius:16px; padding:20px; margin-bottom:12px; transition:border-color 0.15s; }}
+.card:hover {{ border-color:{C['border']}cc; }}
 .card-hdr {{ display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:14px; }}
-.card-type {{ font-size:11px; font-weight:700; letter-spacing:1px; color:{C['muted']}; }}
-.card-title {{ font-size:15px; font-weight:700; color:{C['white']}; margin-top:4px; }}
-.ts {{ color:{C['muted']}; font-size:12px; }}
-.stat-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(76px,1fr)); gap:8px; margin-top:12px; }}
-.stat-box {{ background:{C['bg']}; border-radius:8px; padding:10px; text-align:center; }}
-.stat-val {{ font-size:22px; font-weight:800; }}
-.stat-lbl {{ font-size:10px; font-weight:700; letter-spacing:1px; color:{C['muted']}; margin-top:2px; }}
+.card-type {{ font-size:10px; font-weight:700; letter-spacing:0.8px; color:{C['muted']}; }}
+.card-title {{ font-size:16px; font-weight:700; color:{C['white']}; margin-top:3px; }}
+.ts {{ color:{C['muted']}; font-size:11px; font-family:'Space Mono',monospace; }}
+.stat-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(76px,1fr)); gap:10px; margin-top:12px; }}
+.stat-box {{ background:{C['bg']}; border-radius:12px; padding:12px; text-align:center; }}
+.stat-val {{ font-size:22px; font-weight:800; font-feature-settings:'tnum'; }}
+.stat-lbl {{ font-size:9px; font-weight:700; letter-spacing:0.5px; color:{C['muted']}; margin-top:3px; }}
 
 /* Ticker rows */
-.row {{ padding:12px 0; border-bottom:1px solid {C['border']}; }}
+.row {{ padding:14px 0; border-bottom:1px solid {C['border']}60; }}
 .row:last-child {{ border-bottom:none; }}
 .row-top {{ display:flex; justify-content:space-between; align-items:center; }}
-.ticker {{ font-family:monospace; font-size:16px; font-weight:700; color:{C['white']}; }}
-.act {{ border-radius:12px; padding:2px 10px; font-size:11px; font-weight:700; border:1px solid; }}
-.act-call {{ color:{C['green']}; border-color:{C['green']}; background:{C['green']}22; }}
-.act-put  {{ color:{C['red']};   border-color:{C['red']};   background:{C['red']}22; }}
-.act-skip {{ color:{C['muted']}; border-color:{C['border']}; background:{C['border']}44; }}
-.score-bar {{ background:{C['border']}; border-radius:4px; height:8px; margin:7px 0 3px; overflow:hidden; }}
-.score-fill {{ height:8px; border-radius:4px; }}
-.pnl-bar {{ background:{C['border']}; border-radius:4px; height:6px; position:relative; overflow:hidden; margin-top:6px; }}
-.pnl-fill {{ position:absolute; top:0; height:6px; border-radius:4px; }}
+.ticker {{ font-size:15px; font-weight:800; color:{C['white']}; letter-spacing:0.3px; }}
+.act {{ border-radius:100px; padding:3px 12px; font-size:10px; font-weight:700; letter-spacing:0.3px; }}
+.act-call {{ color:{C['green']}; background:{C['green']}15; }}
+.act-put  {{ color:{C['red']};   background:{C['red']}15; }}
+.act-skip {{ color:{C['muted']}; background:{C['muted']}15; }}
+.score-bar {{ background:{C['border']}; border-radius:100px; height:4px; margin:8px 0 4px; overflow:hidden; }}
+.score-fill {{ height:4px; border-radius:100px; transition:width 0.4s cubic-bezier(.25,.46,.45,.94); }}
+.pnl-bar {{ background:{C['border']}; border-radius:100px; height:4px; position:relative; overflow:hidden; margin-top:6px; }}
+.pnl-fill {{ position:absolute; top:0; height:4px; border-radius:100px; }}
 
 /* Analysis dropdown */
 details {{ margin-top:10px; }}
 details > summary {{ cursor:pointer; color:{C['muted']}; font-size:11px; font-weight:700; letter-spacing:0.5px; list-style:none; padding:6px 0 4px; user-select:none; }}
 details > summary::-webkit-details-marker {{ display:none; }}
-details > summary::before {{ content:'▶  ANALYSIS BREAKDOWN'; }}
-details[open] > summary::before {{ content:'▼  ANALYSIS BREAKDOWN'; color:{C['accent']}; }}
-.analysis-wrap {{ margin-top:10px; background:{C['bg']}; border-radius:10px; padding:14px; display:flex; flex-direction:column; gap:10px; }}
-.agent-section {{ background:{C['card']}; border:1px solid {C['border']}; border-radius:10px; padding:14px; }}
-.agent-section-hdr {{ display:flex; justify-content:space-between; align-items:center; margin-bottom:2px; }}
-.agent-section-name {{ font-size:10px; font-weight:800; letter-spacing:1px; }}
-.agent-section-badge {{ font-size:10px; font-weight:700; border:1px solid; border-radius:20px; padding:2px 10px; }}
+details > summary::before {{ content:'\25B6  View Analysis'; }}
+details[open] > summary::before {{ content:'\25BC  Hide Analysis'; color:{C['green']}; }}
+.analysis-wrap {{ margin-top:10px; background:{C['bg']}; border:1px solid {C['border']}; border-radius:16px; padding:14px; display:flex; flex-direction:column; gap:8px; }}
+.agent-section {{ background:{C['card']}; border:1px solid {C['border']}; border-radius:12px; padding:14px 16px; }}
+.agent-section-hdr {{ display:flex; justify-content:space-between; align-items:center; margin-bottom:4px; }}
+.agent-section-name {{ font-size:10px; font-weight:800; letter-spacing:0.8px; }}
+.agent-section-badge {{ font-size:11px; font-weight:700; font-family:'Space Mono',monospace; }}
 .greeks-row {{ display:flex; gap:8px; flex-wrap:wrap; }}
-.greek {{ background:{C['bg']}; border:1px solid {C['border']}; border-radius:6px; padding:5px 9px; font-size:11px; font-family:monospace; color:{C['accent']}; }}
-.summary-box {{ background:{C['card2']}; border-radius:8px; padding:12px 14px; font-size:12px; line-height:1.6; color:{C['text']}; border-left:3px solid {C['accent']}; }}
-.reasoning-box {{ background:{C['card']}; border-radius:8px; padding:12px 14px; font-size:12px; line-height:1.7; color:{C['muted']}; }}
-.note {{ background:{C['card']}; border-radius:6px; padding:10px 14px; margin-top:8px; font-size:12px; line-height:1.6; color:{C['muted']}; border-left:3px solid; }}
+.greek {{ background:{C['bg']}; border:1px solid {C['border']}; border-radius:100px; padding:3px 10px; font-size:11px; font-family:'Space Mono',monospace; color:{C['text']}; font-weight:500; }}
+.summary-box {{ background:{C['card2']}; border-radius:12px; padding:12px 14px; font-size:12px; line-height:1.6; color:{C['text']}; border-left:3px solid {C['green']}; }}
+.reasoning-box {{ background:{C['card']}; border-radius:12px; padding:12px 14px; font-size:12px; line-height:1.7; color:{C['muted']}; }}
+.note {{ background:{C['card']}; border-radius:8px; padding:10px 14px; margin-top:8px; font-size:12px; line-height:1.6; color:{C['muted']}; border-left:3px solid; }}
 
-.empty {{ text-align:center; padding:60px 20px; color:{C['muted']}; font-size:15px; }}
-.footer {{ text-align:center; color:{C['muted']}; font-size:11px; padding:20px 0 8px; }}
+.empty {{ text-align:center; padding:60px 20px; color:{C['muted']}; font-size:14px; }}
+.footer {{ text-align:center; color:{C['muted']}50; font-size:11px; padding:24px 0 8px; font-weight:500; }}
+
+/* Tabs */
+.tabs {{ display:flex; gap:4px; margin-bottom:20px; background:{C['card']}; border:1px solid {C['border']}; border-radius:12px; padding:4px; }}
+.tab-btn {{ flex:1; padding:10px 0; background:transparent; border:none; border-radius:8px; color:{C['muted']}; font-size:13px; font-weight:600; cursor:pointer; font-family:inherit; transition:all 0.15s; display:flex; align-items:center; justify-content:center; gap:8px; }}
+.tab-btn.active {{ background:{C['card2']}; color:{C['white']}; }}
+.tab-btn:hover:not(.active) {{ color:{C['text']}; }}
+.tab-pane {{ display:none; }}
+.tab-pane.active {{ display:block; }}
+
+/* Position cards */
+.pos-card {{ background:{C['card']}; border:1px solid {C['border']}; border-radius:16px; padding:20px; margin-bottom:12px; transition:border-color 0.15s; }}
+.pos-card:hover {{ border-color:{C['border']}cc; }}
+.pos-top {{ display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:14px; }}
+.pos-ticker {{ font-size:22px; font-weight:800; color:{C['white']}; letter-spacing:-0.3px; }}
+.pos-pnl {{ text-align:right; }}
+.pos-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:10px; margin-top:14px; }}
+.pos-cell {{ background:{C['bg']}; border-radius:12px; padding:14px 16px; }}
+.pos-cell-lbl {{ font-size:10px; font-weight:700; color:{C['muted']}; margin-bottom:6px; text-transform:uppercase; letter-spacing:0.5px; }}
+.pos-cell-val {{ font-size:14px; font-weight:700; font-feature-settings:'tnum'; }}
+.greeks-row {{ display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }}
+.greek {{ background:{C['bg']}; border:1px solid {C['border']}; border-radius:100px; padding:3px 10px; font-size:11px; font-family:'Space Mono',monospace; color:{C['text']}; }}
+
+/* Entrance animation */
+@keyframes fadeUp {{ from {{ opacity:0; transform:translateY(12px); }} to {{ opacity:1; transform:translateY(0); }} }}
+.card, .pos-card {{ animation:fadeUp 0.35s cubic-bezier(.25,.46,.45,.94) both; }}
 </style></head>
 <body><div class="wrap">
 
-<div class="hdr">
-  <div>
-    <div class="hdr-title">Trading Bot</div>
-    <div class="hdr-sub">{now.strftime('%A, %B %-d %Y')} &nbsp;·&nbsp; {now.strftime('%-I:%M %p ET')}</div>
+<div class="topbar">
+  <div class="topbar-left">
+    <div class="topbar-logo">📈</div>
+    <span class="topbar-brand">Trading Bot</span>
   </div>
-  <div class="hdr-right">
-    <span class="badge" style="color:{C['green']};border-color:{C['green']};background:{C['green']}22;">LIVE</span>
+  <div class="topbar-right">
+    <span class="topbar-time">{now.strftime('%a, %b %-d')} &middot; {now.strftime('%-I:%M %p ET')}</span>
+    <span class="live-pill">Live</span>
     <a href="/logout" class="logout">Sign out</a>
   </div>
 </div>
 
 {_render_live_stats(live)}
 
-{alert_html}
+<div class="tabs">
+  <button class="tab-btn active" onclick="switchTab('activity',this)">Activity</button>
+  <button class="tab-btn" onclick="switchTab('positions',this)">Positions <span style="background:{C['green']}18;color:{C['green']};border-radius:100px;padding:2px 8px;font-size:11px;font-weight:700;">{len(positions)}</span></button>
+</div>
 
+<div id="tab-activity" class="tab-pane active">
+{alert_html}
 <div class="footer">Auto-refreshes every 30s &nbsp;·&nbsp; {len(alerts)} alerts logged</div>
+</div>
+
+<div id="tab-positions" class="tab-pane">
+{_render_positions_tab(positions)}
+<div class="footer">Auto-refreshes every 30s</div>
+</div>
+
+<script>
+function switchTab(name, btn) {{
+  document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('tab-' + name).classList.add('active');
+  btn.classList.add('active');
+  localStorage.setItem('activeTab', name);
+}}
+(function() {{
+  var t = localStorage.getItem('activeTab');
+  if (t) {{
+    var btn = document.querySelector('.tab-btn[onclick*="' + t + '"]');
+    if (btn) switchTab(t, btn);
+  }}
+}})();
+</script>
 </div></body></html>"""
+
+
+def _render_positions_tab(positions: list) -> str:
+    if not positions:
+        return f'<div class="empty">No open positions.</div>'
+    if len(positions) == 1 and positions[0].get("error"):
+        return f'<div class="empty">Could not load positions: {positions[0]["error"]}</div>'
+
+    cards = ""
+    for p in positions:
+        ticker    = p["ticker"]
+        opt_type  = p["opt_type"]          # "C" or "P"
+        strike    = p["strike"]
+        expiry    = p.get("expiry", "—")
+        dte       = p.get("dte")
+        contracts = p["contracts"]
+        entry     = p["entry_price"]
+        cur       = p["current_price"]
+        lastday   = p["lastday_price"]
+        cost      = p["cost_basis"]
+        mktval    = p["market_value"]
+        upl       = p["unrealized_pl"]
+        uplpc     = p["unrealized_plpc"]
+        chg       = p["change_today"]
+        action    = p.get("action", "")
+        open_date = p.get("open_date", "—")
+        bb_score  = p.get("bull_bear_score")
+
+        is_call    = opt_type == "C"
+        type_label = "CALL" if is_call else "PUT"
+        type_color = C["green"] if is_call else C["red"]
+        pnl_color  = C["green"] if upl >= 0 else C["red"]
+        chg_color  = C["green"] if chg >= 0 else C["red"]
+
+        # P&L progress bar (centred at 0, ±40% = full bar)
+        clamped  = max(-0.40, min(0.75, uplpc))
+        half_pct = int(abs(clamped) / 0.40 * 50)
+        bar_left = 50 if uplpc >= 0 else 50 - half_pct
+
+        # DTE color
+        dte_color = C["red"] if dte is not None and dte <= 3 else C["yellow"] if dte is not None and dte <= 7 else C["accent"]
+        dte_str   = f"{dte} DTE" if dte is not None else "— DTE"
+
+        # Stop / target markers
+        stop_val   = entry * (1 - 0.40)
+        target_val = entry * (1 + 0.75)
+
+        # Greeks from trade entry
+        delta = p.get("entry_delta")
+        theta = p.get("entry_theta")
+        gamma = p.get("entry_gamma")
+        vega  = p.get("entry_vega")
+        greeks_html = ""
+        greeks = []
+        if delta is not None: greeks.append(f"Δ {delta:+.3f}")
+        if gamma is not None: greeks.append(f"Γ {gamma:.5f}")
+        if theta is not None: greeks.append(f"Θ {theta:+.3f}")
+        if vega  is not None: greeks.append(f"ν {vega:.3f}")
+        if greeks:
+            greeks_html = '<div class="greeks-row">' + "".join(
+                f'<span class="greek">{g}</span>' for g in greeks
+            ) + "</div>"
+
+        bb_html = ""
+        if bb_score is not None:
+            bb_fill  = C["green"] if bb_score >= 0.65 else C["yellow"] if bb_score >= 0.45 else C["red"]
+            bb_html  = f'''<div style="margin-top:12px;">
+  <div style="display:flex;justify-content:space-between;font-size:10px;color:{C["muted"]};margin-bottom:3px;">
+    <span>ENTRY CONVICTION</span><span style="color:{bb_fill};font-weight:700;">{bb_score:.2f}</span>
+  </div>
+  <div class="score-bar"><div class="score-fill" style="width:{int(bb_score*100)}%;background:{bb_fill};"></div></div>
+  <div style="display:flex;justify-content:space-between;color:{C["muted"]};font-size:9px;margin-top:2px;"><span>BEAR</span><span>NEUTRAL</span><span>BULL</span></div>
+</div>'''
+
+        cards += f'''<div class="pos-card">
+  <div class="pos-top">
+    <div>
+      <div style="display:flex;align-items:center;gap:10px;">
+        <span class="pos-ticker">{ticker}</span>
+        <span style="font-size:12px;font-weight:800;padding:3px 10px;border-radius:10px;border:1px solid {type_color};color:{type_color};background:{type_color}22;">{type_label}</span>
+      </div>
+      <div style="margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <span style="font-size:13px;font-weight:800;font-family:monospace;background:{type_color}22;border:1px solid {type_color}55;border-radius:8px;padding:3px 10px;color:{type_color};">STRIKE ${strike:,.2f}</span>
+        <span style="font-size:13px;font-weight:800;font-family:monospace;background:{dte_color}22;border:1px solid {dte_color}55;border-radius:8px;padding:3px 10px;color:{dte_color};">{dte_str}</span>
+        <span style="font-size:11px;color:{C["muted"]};">exp {expiry}</span>
+      </div>
+    </div>
+    <div class="pos-pnl">
+      <div style="font-size:22px;font-weight:800;color:{pnl_color};">{uplpc:+.1%}</div>
+      <div style="font-size:13px;font-weight:700;color:{pnl_color};">${upl:+,.2f}</div>
+      <div style="font-size:11px;color:{chg_color};margin-top:2px;">today {chg:+.1%}</div>
+    </div>
+  </div>
+
+  <div class="pnl-bar" style="height:8px;">
+    <div class="pnl-fill" style="left:{bar_left}%;width:{half_pct}%;background:{pnl_color};height:8px;"></div>
+  </div>
+  <div style="display:flex;justify-content:space-between;font-size:9px;color:{C["muted"]};margin-top:2px;">
+    <span>stop −40%</span><span>0</span><span>target +75%</span>
+  </div>
+
+  <div class="pos-grid">
+    <div class="pos-cell">
+      <div class="pos-cell-lbl">ENTRY PRICE</div>
+      <div class="pos-cell-val" style="color:{C["white"]};">${entry:.2f}</div>
+      <div style="font-size:10px;color:{C["muted"]};margin-top:2px;">{contracts} contracts</div>
+    </div>
+    <div class="pos-cell">
+      <div class="pos-cell-lbl">CURRENT PRICE</div>
+      <div class="pos-cell-val" style="color:{C["text"]};">${cur:.2f}</div>
+      <div style="font-size:10px;color:{C["muted"]};margin-top:2px;">last close ${lastday:.2f}</div>
+    </div>
+    <div class="pos-cell">
+      <div class="pos-cell-lbl">OPTION VALUE</div>
+      <div class="pos-cell-val" style="color:{C["accent"]};">${mktval:,.2f}</div>
+      <div style="font-size:10px;color:{C["muted"]};margin-top:2px;">cost ${cost:,.2f}</div>
+    </div>
+    <div class="pos-cell">
+      <div class="pos-cell-lbl">STOP / TARGET</div>
+      <div class="pos-cell-val" style="color:{C["muted"]};">${stop_val:.2f} / ${target_val:.2f}</div>
+      <div style="font-size:10px;color:{C["muted"]};margin-top:2px;">opened {open_date}</div>
+    </div>
+  </div>
+
+  {greeks_html}
+  {bb_html}
+</div>'''
+
+    return cards
 
 
 def _render_live_stats(live: dict) -> str:
@@ -381,27 +659,31 @@ def _render_live_stats(live: dict) -> str:
         if tl: today_note += f'avg loss {tl_avg:+.1%}'
         today_note += '</div>'
 
-    return f"""<div class="stats-bar">
+    pnl_arrow = "\u25B2" if dpnl >= 0 else "\u25BC"
+
+    return f"""<div style="margin-bottom:24px;">
+  <div style="font-size:12px;font-weight:600;color:{C['muted']};margin-bottom:4px;">Portfolio Value</div>
+  <div style="font-size:clamp(32px,5vw,42px);font-weight:800;color:{C['white']};letter-spacing:-1px;line-height:1.1;font-feature-settings:'tnum';">${pv:,.2f}</div>
+  <div style="display:inline-flex;align-items:center;gap:6px;margin-top:8px;font-size:14px;font-weight:700;color:{dpnl_color};">{pnl_arrow} ${dpnl:+,.2f} ({dpct:+.2%}) today</div>
+  <div style="font-size:12px;color:{C['muted']};margin-top:10px;font-weight:500;"><span style="color:{opnl_color};">Open P&amp;L {opnl:+,.2f}</span> &middot; Buying power ${bp:,.2f}</div>
+  {open_detail_html}
+</div>
+<div class="stats-bar" style="grid-template-columns:repeat(3,1fr);">
   <div class="stat-tile">
-    <div class="stat-label">PORTFOLIO VALUE</div>
-    <div class="stat-big" style="color:{C['white']};">${pv:,.2f}</div>
-    <div class="stat-sub">Buying power: ${bp:,.2f}</div>
-  </div>
-  <div class="stat-tile">
-    <div class="stat-label">DAILY P&amp;L</div>
-    <div class="stat-big" style="color:{dpnl_color};">{dpnl:+,.2f}</div>
-    <div class="stat-sub" style="color:{dpnl_color};">{dpct:+.2%} today</div>
-  </div>
-  <div class="stat-tile">
-    <div class="stat-label">OPEN P&amp;L &nbsp;·&nbsp; {opos} pos</div>
-    <div class="stat-big" style="color:{opnl_color};">{opnl:+,.2f}</div>
-    {open_detail_html}
-  </div>
-  <div class="stat-tile">
-    <div class="stat-label">ALL-TIME</div>
-    <div class="stat-big" style="color:{wr_color};">{wr:.0%}</div>
-    <div class="stat-sub">{tw}W / {tl}L today &nbsp;·&nbsp; {at} total</div>
+    <div class="stat-label">Today</div>
+    <div class="stat-big"><span style="color:{C['green']};">{tw}W</span> <span style="color:{C['muted']};">/</span> <span style="color:{C['red']};">{tl}L</span></div>
+    <div class="stat-sub">{at} all-time trades</div>
     {today_note}
+  </div>
+  <div class="stat-tile">
+    <div class="stat-label">Win Rate</div>
+    <div class="stat-big" style="color:{wr_color};">{wr:.0%}</div>
+    <div class="stat-sub">across all closed</div>
+  </div>
+  <div class="stat-tile">
+    <div class="stat-label">Open Positions</div>
+    <div class="stat-big" style="color:{C['white']};">{opos}</div>
+    <div class="stat-sub">max 5 allowed</div>
   </div>
 </div>"""
 
@@ -448,6 +730,8 @@ def _render_scan(a: dict) -> str:
         vega    = e.get("vega")
         spread  = e.get("spread_pct")
         dte     = e.get("dte")
+        strike  = e.get("strike")
+        expiry  = e.get("expiry", "")
         reason  = e.get("rejection_reason", "")
         sym     = e.get("option_symbol", "")
         signals = e.get("signals", {})
@@ -470,10 +754,25 @@ def _render_scan(a: dict) -> str:
             f"score {cs:.0f}/100"  if cs    else "",
             f"${prem:.2f}/c"       if prem  else "",
             f"Δ{delta:+.3f}"       if delta is not None else "",
-            f"{dte}DTE"            if dte   else "",
+            f"{dte}DTE"            if dte is not None and status != "executed" else "",
             f'<span style="font-family:monospace;font-size:10px;">{sym}</span>'
                                    if sym and status == "executed" else "",
         ]))
+
+        # Strike + DTE detail row for executed trades
+        executed_detail = ""
+        if status == "executed":
+            pills = []
+            if strike is not None:
+                strike_color = C["green"] if "call" in action else C["red"]
+                pills.append(f'<span style="font-size:12px;font-weight:800;font-family:monospace;background:{strike_color}22;border:1px solid {strike_color}55;border-radius:8px;padding:4px 10px;color:{strike_color};">STRIKE ${strike:,.2f}</span>')
+            if dte is not None:
+                dte_color = C["red"] if dte <= 3 else C["yellow"] if dte <= 7 else C["accent"]
+                pills.append(f'<span style="font-size:12px;font-weight:800;font-family:monospace;background:{dte_color}22;border:1px solid {dte_color}55;border-radius:8px;padding:4px 10px;color:{dte_color};">{dte} DTE</span>')
+            if expiry:
+                pills.append(f'<span style="font-size:11px;color:{C["muted"]};padding:4px 2px;">exp {expiry}</span>')
+            if pills:
+                executed_detail = f'<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px;">{"".join(pills)}</div>'
 
         note = ""
         if reason and status in ("rejected", "passed"):
@@ -495,6 +794,7 @@ def _render_scan(a: dict) -> str:
     <span>BEAR &nbsp;&nbsp; NEUTRAL &nbsp;&nbsp; BULL</span>
     <span style="color:{fill};font-weight:700;">{score:.2f}</span>
   </div>
+  {executed_detail}
   <div style="color:{C['muted']};font-size:11px;margin-top:6px;">{meta}</div>
   {note}
   {analysis}

@@ -1,63 +1,91 @@
 """
 Risk Management Sub-Agent
 =========================
-Evaluates each open position and returns a structured action decision:
-  - HOLD   — within acceptable risk/reward bounds
-  - STOP   — cut the loss now
-  - TARGET — take profit now
-  - TRAIL  — profitable but not at full target; tighten stop to protect gains
+Momentum-aware TP/SL for single-leg long options.
 
-Calibrated for SINGLE-LEG LONG OPTIONS:
-  Options have high leverage (~10x stock). The P&L % reported by Alpaca
-  (unrealized_plpc) is relative to the premium paid, not the underlying.
+Every 15-min check builds a price history per position. Decisions are based on:
+  - Momentum (velocity)  — is the option moving in our favor or against?
+  - Acceleration         — is momentum increasing or fading?
+  - Peak drawdown        — how far has the position pulled back from its high?
+  - DTE theta pressure   — tighten everything as expiry approaches
 
-  Example: paid $1.00/share ($100/contract). If option drops to $0.60,
-  unrealized_plpc = -0.40 (-40%). A -10% threshold would stop out on
-  normal bid/ask spread noise — catastrophically wrong for options.
-
-Correct single-leg thresholds:
-  Stop:   -40% of premium — you still recover 60%, not a wipeout
-  Target: +75% — nearly 2x on premium, excellent for weekly options
-  Trail:  at +40% gain, tighten stop to protect half of that gain
-  DTE-aware: tighten everything as expiry approaches (theta acceleration)
-  EOD-aware: reduce targets near close to guarantee gains
+Key behaviors:
+  RUNNING UP:   widen target, hold through — let winners run
+  MOMENTUM FADING: tighten stop to lock in gains (trailing stop)
+  REVERSING:    close immediately — momentum has flipped against us
+  LOSING:       static stop + DTE tightening — cut losses at threshold
 """
 
+import json
+from collections import defaultdict
 from datetime import date, datetime
 from typing import Literal, Optional
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
 
 ET = ZoneInfo("America/New_York")
 
-# ── Single-leg long options thresholds ────────────────────────────────────────
-# All values are % of option premium cost basis (not underlying stock price).
+# ── Adaptive risk params (written by PerformanceTracker.run_eod_learning) ─────
+import os as _os
+_RISK_PARAMS_FILE = _os.path.join(
+    _os.path.dirname(_os.path.abspath(__file__)), "..", "performance", "risk_params.json"
+)
 
-BASE_STOP_LOSS_PCT   = -0.40   # -40%: cut at 60 cents on the dollar
-BASE_TAKE_PROFIT_PCT =  0.75   # +75%: near-double — the target for weeklies
 
-# DTE tightening — theta decay accelerates exponentially near expiry.
-# These override BASE_STOP_LOSS_PCT when DTE is low.
-DTE_STOP_TIGHTEN = {
-    1: -0.20,   # 1 DTE: options can go to zero in hours — cut fast
-    2: -0.25,   # 2 DTE: very little time value left
-    3: -0.30,   # 3 DTE: theta eating ~10%/day of remaining value
-}
+def _load_risk_params() -> dict:
+    """Load learned risk parameters, fall back to defaults."""
+    try:
+        if _os.path.exists(_RISK_PARAMS_FILE):
+            with open(_RISK_PARAMS_FILE) as f:
+                params = json.load(f)
+                logger.info(
+                    f"[RiskAgent] Loaded adaptive params: "
+                    f"BE={params.get('breakeven_threshold', 0.05):.0%} "
+                    f"SL={params.get('stop_loss_pct', -0.40):.0%} "
+                    f"TP={params.get('take_profit_pct', 0.75):.0%} "
+                    f"trail={params.get('trail_trigger_ratio', 0.52):.0%} "
+                    f"(updated: {params.get('last_updated', 'never')})"
+                )
+                return params
+    except Exception as e:
+        logger.warning(f"[RiskAgent] Failed to load risk_params.json: {e}")
+    return {}
 
-# Time-of-day profit scaling — lock in gains before end of session.
-# After these hours (ET), accept lower profit to guarantee close.
-EOD_TP_SCALE = {
-    15: 0.30,   # After 3:00 PM: take any 30%+ gain and close
-    14: 0.45,   # After 2:00 PM: accept 45% gain to close
-}
 
-# Trail trigger: protect gains once we hit this % of base target
-# At 75% target, trail kicks in at 75% * 0.52 ≈ +39% gain
-TRAIL_TRIGGER_RATIO = 0.52
+_adaptive = _load_risk_params()
+
+# ── Base thresholds (overridden by learned values) ────────────────────────────
+BASE_STOP_LOSS_PCT   = _adaptive.get("stop_loss_pct", -0.40)
+BASE_TAKE_PROFIT_PCT = _adaptive.get("take_profit_pct", 0.75)
+BREAKEVEN_THRESHOLD  = _adaptive.get("breakeven_threshold", 0.05)
+BREAKEVEN_MIN_CHECKS = _adaptive.get("breakeven_min_checks", 3)
+
+_dte_raw = _adaptive.get("dte_stop_tighten", {1: -0.20, 2: -0.25, 3: -0.30, 5: -0.35})
+DTE_STOP_TIGHTEN = {int(k): v for k, v in _dte_raw.items()}
+
+_eod_raw = _adaptive.get("eod_tp_scale", {15: 0.30, 14: 0.45})
+EOD_TP_SCALE = {int(k): v for k, v in _eod_raw.items()}
+
+TRAIL_TRIGGER_RATIO = _adaptive.get("trail_trigger_ratio", 0.52)
+
+# ── Momentum parameters ──────────────────────────────────────────────────────
+# Velocity = change in P&L% per check (each check ≈ 15 min)
+STRONG_MOMENTUM_VELOCITY  =  0.03   # +3%/check = strong move in our favor
+FADING_MOMENTUM_VELOCITY  = -0.01   # pulling back slightly
+REVERSAL_VELOCITY         = -0.03   # -3%/check = sharp reversal
+
+# When momentum is strong, extend target by this multiplier
+MOMENTUM_TARGET_EXTENSION = 1.5     # let target float 50% higher during runs
+
+# Trailing stop: protect this fraction of peak gains when momentum fades
+TRAIL_PROTECT_RATIO       = 0.50    # keep at least 50% of peak gains
+
+# Minimum snapshots before momentum calculations are meaningful
+MIN_SNAPSHOTS_FOR_MOMENTUM = 2
 
 
 class RiskSignal(BaseModel):
@@ -67,69 +95,152 @@ class RiskSignal(BaseModel):
     stop_threshold: float
     target_threshold: float
     dte: Optional[int] = None
+    atr_pct: Optional[float] = None
+    momentum: Optional[str] = None   # "strong_up", "up", "flat", "fading", "reversing"
+    velocity: Optional[float] = None
+    peak_pnl: Optional[float] = None
     reasoning: str
 
 
 class RiskManagementAgent:
+    # Per-position state — persists within the running process (across 15-min checks)
+    _price_history: dict[str, list[dict]] = defaultdict(list)
+    _peak_pnl: dict[str, float] = {}
+
     def evaluate_position(self, position) -> RiskSignal:
         """
-        Evaluate a single Alpaca position object and return a risk decision.
-        position.unrealized_plpc is the % P&L of the option premium (not underlying).
+        Evaluate a single position using momentum-aware TP/SL.
+        Tracks price snapshots each check to compute velocity & acceleration.
         """
         symbol = position.symbol
         pnl_pct = float(position.unrealized_plpc)
+        current_price = float(position.current_price)
+        entry_price = float(position.avg_entry_price)
+        now = datetime.now(ET)
 
+        # ── Record snapshot ──────────────────────────────────────────────
+        self._price_history[symbol].append({
+            "time": now.isoformat(),
+            "price": current_price,
+            "pnl_pct": pnl_pct,
+        })
+        snapshots = self._price_history[symbol]
+        checks = len(snapshots)
+
+        # Track peak P&L
+        prev_peak = self._peak_pnl.get(symbol, pnl_pct)
+        self._peak_pnl[symbol] = max(prev_peak, pnl_pct)
+        peak = self._peak_pnl[symbol]
+
+        # ── Compute momentum ─────────────────────────────────────────────
+        velocity, acceleration, momentum_label = self._compute_momentum(snapshots)
+
+        # ── Base thresholds ──────────────────────────────────────────────
         dte = self._parse_dte(symbol)
-        stop_threshold   = self._dynamic_stop(dte)
-        target_threshold = self._dynamic_target()
-        trail_trigger    = target_threshold * TRAIL_TRIGGER_RATIO
+        base_stop = self._dte_adjusted_stop(dte)
+        base_target = self._eod_adjusted_target()
 
-        # ── Decision logic ─────────────────────────────────────────────────
+        # ── Momentum-adjusted thresholds ─────────────────────────────────
+        stop_threshold, target_threshold, trail_stop = self._momentum_thresholds(
+            base_stop, base_target, peak, pnl_pct, velocity, momentum_label, dte, checks,
+        )
 
+        # ── Decision logic (priority order) ──────────────────────────────
+
+        # 1. Hard stop-loss — always respected
         if pnl_pct <= stop_threshold:
-            dte_note = f" (tightened: {dte} DTE)" if dte is not None and dte <= 3 else ""
-            reasoning = (
-                f"Stop loss triggered — premium down {pnl_pct:.1%} "
-                f"vs {stop_threshold:.1%} threshold{dte_note}. "
-                f"Cutting loss to preserve remaining premium value."
-            )
+            dte_note = f" ({dte} DTE)" if dte is not None and dte <= 5 else ""
             action = "stop"
+            reasoning = (
+                f"Stop loss — down {pnl_pct:.1%} vs {stop_threshold:.1%} threshold{dte_note}. "
+                f"Momentum: {momentum_label} (v={velocity:+.2%}/chk)"
+            )
 
+        # 2. Sharp reversal — was profitable, now reversing fast
+        elif (momentum_label == "reversing" and peak > BREAKEVEN_THRESHOLD
+              and pnl_pct < peak * 0.5 and checks >= MIN_SNAPSHOTS_FOR_MOMENTUM):
+            action = "stop"
+            reasoning = (
+                f"Momentum reversal — was {peak:+.1%}, now {pnl_pct:+.1%} "
+                f"(v={velocity:+.2%}/chk). Closing before gains evaporate."
+            )
+
+        # 3. Trailing stop — momentum fading, protect gains
+        elif (trail_stop is not None and pnl_pct <= trail_stop
+              and checks >= BREAKEVEN_MIN_CHECKS):
+            action = "stop"
+            reasoning = (
+                f"Trailing stop hit — peak was {peak:+.1%}, trail at {trail_stop:+.1%}, "
+                f"now {pnl_pct:+.1%}. Momentum: {momentum_label} (v={velocity:+.2%}/chk). "
+                f"Locking in gains."
+            )
+
+        # 4. Take profit — but extend if momentum is strong
         elif pnl_pct >= target_threshold:
-            reasoning = (
-                f"Take profit triggered — premium up {pnl_pct:.1%} "
-                f"vs {target_threshold:.1%} target. Banking gains."
-            )
-            action = "target"
+            if momentum_label == "strong_up":
+                # Don't take profit yet — momentum is strong, let it run
+                action = "trail"
+                reasoning = (
+                    f"At target {pnl_pct:+.1%} but momentum STRONG (v={velocity:+.2%}/chk). "
+                    f"Letting it run — extended target {target_threshold:.0%}, "
+                    f"trail protecting at {trail_stop:+.1%}"
+                )
+            else:
+                action = "target"
+                reasoning = (
+                    f"Take profit — up {pnl_pct:.1%} vs {target_threshold:.1%} target. "
+                    f"Momentum: {momentum_label}. Banking gains."
+                )
 
-        elif pnl_pct >= trail_trigger:
+        # 5. Breakeven protection — was profitable, fading back to zero
+        elif (peak >= BREAKEVEN_THRESHOLD
+              and pnl_pct < BREAKEVEN_THRESHOLD * 0.4
+              and momentum_label in ("fading", "reversing")
+              and checks >= BREAKEVEN_MIN_CHECKS):
+            action = "stop"
             reasoning = (
-                f"Trailing — premium up {pnl_pct:.1%} ({pnl_pct/target_threshold:.0%} of "
-                f"{target_threshold:.0%} target). Stop raised to breakeven to protect gains."
+                f"Breakeven stop — was {peak:+.1%}, faded to {pnl_pct:+.1%}. "
+                f"Momentum: {momentum_label} (v={velocity:+.2%}/chk). Protecting capital."
             )
+
+        # 6. Profitable and trailing — tighten stop to protect gains
+        elif trail_stop is not None and pnl_pct > 0:
             action = "trail"
-
-        else:
-            dte_note = f" | {dte} DTE remaining" if dte is not None else ""
             reasoning = (
-                f"Holding — premium {pnl_pct:+.1%} within bounds "
-                f"[stop: {stop_threshold:.0%} | target: {target_threshold:.0%}]{dte_note}"
+                f"Trailing — up {pnl_pct:+.1%} (peak {peak:+.1%}). "
+                f"Momentum: {momentum_label} (v={velocity:+.2%}/chk). "
+                f"Trail stop at {trail_stop:+.1%}."
             )
+
+        # 7. Hold — within bounds
+        else:
+            dte_note = f" | {dte} DTE" if dte is not None else ""
             action = "hold"
+            reasoning = (
+                f"Holding — {pnl_pct:+.1%} within [{stop_threshold:.0%}, {target_threshold:.0%}]. "
+                f"Momentum: {momentum_label} (v={velocity:+.2%}/chk) | "
+                f"peak={peak:+.1%}{dte_note}"
+            )
 
         logger.info(
-            f"[RiskAgent] {symbol}: {action.upper()} | P&L={pnl_pct:.1%} | "
+            f"[RiskAgent] {symbol}: {action.upper()} | P&L={pnl_pct:+.1%} | "
+            f"peak={peak:+.1%} | v={velocity:+.3f} | {momentum_label} | "
             f"stop={stop_threshold:.0%} | target={target_threshold:.0%}"
+            + (f" | trail={trail_stop:+.1%}" if trail_stop is not None else "")
             + (f" | DTE={dte}" if dte is not None else "")
+            + f" | checks={checks}"
         )
 
         return RiskSignal(
             symbol=symbol,
             action=action,
             pnl_pct=round(pnl_pct, 4),
-            stop_threshold=stop_threshold,
-            target_threshold=target_threshold,
+            stop_threshold=round(stop_threshold, 4),
+            target_threshold=round(target_threshold, 4),
             dte=dte,
+            momentum=momentum_label,
+            velocity=round(velocity, 4) if velocity else None,
+            peak_pnl=round(peak, 4),
             reasoning=reasoning,
         )
 
@@ -138,34 +249,168 @@ class RiskManagementAgent:
         if not positions:
             logger.info("[RiskAgent] No open positions to evaluate")
             return []
-        return [self.evaluate_position(p) for p in positions]
+        signals = [self.evaluate_position(p) for p in positions]
+        # Clean up tracking for positions no longer open
+        open_symbols = {p.symbol for p in positions}
+        for sym in list(self._price_history.keys()):
+            if sym not in open_symbols:
+                self._price_history.pop(sym, None)
+                self._peak_pnl.pop(sym, None)
+        return signals
 
-    def _dynamic_stop(self, dte: Optional[int]) -> float:
-        """Tighten stop loss as expiry approaches (theta acceleration)."""
+    # ── Momentum calculation ──────────────────────────────────────────────────
+
+    def _compute_momentum(self, snapshots: list[dict]) -> tuple[float, float, str]:
+        """
+        Compute velocity and acceleration from P&L snapshots.
+        Returns (velocity, acceleration, label).
+
+        velocity     = avg P&L change per check (recent 3 checks weighted more)
+        acceleration = change in velocity (is momentum building or fading?)
+        label        = "strong_up" | "up" | "flat" | "fading" | "reversing"
+        """
+        if len(snapshots) < MIN_SNAPSHOTS_FOR_MOMENTUM:
+            return 0.0, 0.0, "flat"
+
+        # Use last 6 snapshots max (90 min of data)
+        recent = snapshots[-6:]
+        pnls = [s["pnl_pct"] for s in recent]
+
+        # Weighted velocity: recent changes matter more
+        changes = [pnls[i] - pnls[i - 1] for i in range(1, len(pnls))]
+        if not changes:
+            return 0.0, 0.0, "flat"
+
+        # Weight recent changes 2x
+        weights = [1.0] * len(changes)
+        if len(weights) >= 2:
+            weights[-1] = 2.0
+            weights[-2] = 1.5
+        total_w = sum(weights)
+        velocity = sum(c * w for c, w in zip(changes, weights)) / total_w
+
+        # Acceleration: change in velocity between first half and second half
+        acceleration = 0.0
+        if len(changes) >= 3:
+            mid = len(changes) // 2
+            v_early = sum(changes[:mid]) / mid
+            v_late = sum(changes[mid:]) / (len(changes) - mid)
+            acceleration = v_late - v_early
+
+        # Classify momentum
+        if velocity >= STRONG_MOMENTUM_VELOCITY:
+            label = "strong_up"
+        elif velocity > 0.005:
+            label = "up"
+        elif velocity >= FADING_MOMENTUM_VELOCITY:
+            label = "flat"
+        elif velocity >= REVERSAL_VELOCITY:
+            label = "fading"
+        else:
+            label = "reversing"
+
+        return velocity, acceleration, label
+
+    # ── Momentum-adjusted thresholds ──────────────────────────────────────────
+
+    def _momentum_thresholds(
+        self,
+        base_stop: float,
+        base_target: float,
+        peak: float,
+        pnl_pct: float,
+        velocity: float,
+        momentum: str,
+        dte: Optional[int],
+        checks: int,
+    ) -> tuple[float, float, Optional[float]]:
+        """
+        Adjust stop/target/trail based on momentum and position state.
+        Returns (stop_threshold, target_threshold, trail_stop_or_None).
+        """
+        stop = base_stop
+        target = base_target
+        trail_stop = None
+
+        # ── Extend target when momentum is strong ────────────────────────
+        if momentum == "strong_up" and pnl_pct > 0:
+            target = base_target * MOMENTUM_TARGET_EXTENSION
+
+        # ── Trailing stop: once profitable, protect gains ────────────────
+        if peak > BREAKEVEN_THRESHOLD and checks >= BREAKEVEN_MIN_CHECKS:
+            if momentum in ("strong_up", "up"):
+                # Momentum in our favor — give wide trailing room
+                # Protect 40% of peak gains (let it breathe)
+                trail_stop = peak * 0.40
+            elif momentum == "flat":
+                # Flat momentum — standard protection
+                trail_stop = peak * TRAIL_PROTECT_RATIO
+            elif momentum == "fading":
+                # Fading — tighten trail to protect 65% of peak
+                trail_stop = peak * 0.65
+            elif momentum == "reversing":
+                # Reversing hard — protect 80% of peak (very tight)
+                trail_stop = peak * 0.80
+
+            # Trail stop floor: never trail below breakeven once profitable
+            if trail_stop is not None and peak > 0.10:
+                trail_stop = max(trail_stop, 0.01)
+
+        # ── DTE urgency: tighten everything near expiry ──────────────────
+        if dte is not None and dte <= 2:
+            # With 0-2 DTE, theta is eating the position alive
+            # Lower target to grab any gain, tighten trail hard
+            target = min(target, 0.15)
+            if trail_stop is not None:
+                trail_stop = max(trail_stop, peak * 0.70)
+
+        return stop, target, trail_stop
+
+    # ── Static threshold helpers ──────────────────────────────────────────────
+
+    def _dte_adjusted_stop(self, dte: Optional[int]) -> float:
+        """Tighten stop loss as expiry approaches."""
         if dte is not None:
             for threshold_dte, tighter_stop in sorted(DTE_STOP_TIGHTEN.items()):
                 if dte <= threshold_dte:
                     return tighter_stop
         return BASE_STOP_LOSS_PCT
 
-    def _dynamic_target(self) -> float:
-        """Scale take profit down near end of day to guarantee realized gains."""
+    def _eod_adjusted_target(self) -> float:
+        """Scale take profit down near end of day."""
         now_et = datetime.now(ET)
         for hour, scaled_tp in sorted(EOD_TP_SCALE.items(), reverse=True):
             if now_et.hour >= hour:
                 return scaled_tp
         return BASE_TAKE_PROFIT_PCT
 
+    # ── Utility ───────────────────────────────────────────────────────────────
+
+    def check_correlation(self, positions: list) -> bool:
+        from collections import Counter
+        tickers = [self._parse_ticker(p.symbol) for p in positions]
+        prefix_counts = Counter(t[:2] for t in tickers if len(t) >= 2)
+        for prefix, count in prefix_counts.items():
+            if count > 3:
+                logger.warning(
+                    f"[RiskAgent] Correlation warning: {count} positions share prefix '{prefix}'"
+                )
+                return True
+        return False
+
+    def _parse_ticker(self, occ_symbol: str) -> str:
+        i = 0
+        while i < len(occ_symbol) and occ_symbol[i].isalpha():
+            i += 1
+        return occ_symbol[:i]
+
     def _parse_dte(self, occ_symbol: str) -> Optional[int]:
-        """
-        Parse days to expiry from OCC option symbol format:
-        TICKER + YYMMDD + C/P + strike (e.g. AAPL260313C00185000)
-        """
+        """Parse DTE from OCC symbol: TICKER + YYMMDD + C/P + strike."""
         try:
             i = 0
             while i < len(occ_symbol) and occ_symbol[i].isalpha():
                 i += 1
-            date_str = occ_symbol[i:i + 6]   # YYMMDD
+            date_str = occ_symbol[i:i + 6]
             expiry = datetime.strptime(date_str, "%y%m%d").date()
             return max((expiry - date.today()).days, 0)
         except Exception:

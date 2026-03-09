@@ -19,9 +19,9 @@ class Config:
 
     # Options-specific
     MIN_DTE: int = 5
-    MAX_DTE: int = 14
-    MAX_IV_RANK: float = 80.0
-    MIN_AGENT_AGREEMENT: int = 3  # out of 4 sub-agents
+    MAX_DTE: int = 30
+    MAX_IV_RANK: float = 90.0  # absolute ceiling for early exit (only blocks calls; puts pass through)
+    MIN_AGENT_AGREEMENT: int = 2  # out of 4 sub-agents (with strong conviction required)
 
     # Claude models — Sonnet for orchestrator decisions, Haiku for cheap sub-tasks
     CLAUDE_MODEL: str = "claude-sonnet-4-6"

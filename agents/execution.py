@@ -38,8 +38,8 @@ DELTA_TOLERANCE       = 0.15   # Accept deltas in [TARGET - tol, TARGET + tol]
 MIN_PREMIUM           = 0.20   # Skip contracts priced below $0.20/share ($20/contract)
 MAX_CONTRACTS         = 10     # Hard cap regardless of portfolio size
 MIN_DTE               = 5
-MAX_DTE               = 14
-MAX_BID_ASK_SPREAD_PCT = 0.35  # Reject options where (ask-bid)/mid > 35% — illiquid
+MAX_DTE               = 30
+MAX_BID_ASK_SPREAD_PCT = 0.20  # Reject options where (ask-bid)/mid > 20% — illiquid
 
 
 class ExecutionResult(BaseModel):
@@ -59,6 +59,7 @@ class ExecutionResult(BaseModel):
     dte: Optional[int] = None
     spread_pct: Optional[float] = None             # bid/ask spread as % of midpoint
     score: float = 0.0                   # trade quality score (0-100)
+    limit_price: Optional[float] = None
     rejection_reason: Optional[str] = None
     timestamp: datetime = Field(default_factory=lambda: datetime.now(ET))
 
@@ -76,57 +77,75 @@ class ExecutionAgent:
     def score_result(result: ExecutionResult) -> float:
         """
         Score a tradeable ExecutionResult (0-100) based on contract quality.
-        Used to pick the single best trade per scan period.
+        Used to pick the best trade(s) per scan period.
 
         Components:
-          Delta   (0-35 pts) — closer to 0.35 target = better risk/reward
-          Theta   (0-25 pts) — higher absolute theta = more daily decay income
-          DTE     (0-20 pts) — prefer 7-10 DTE sweet spot
-          Premium (0-10 pts) — $0.50-$3.00 midpoint is ideal liquidity range
-          Spread  (0-10 pts) — tighter bid/ask spread = less slippage on entry/exit
+          Delta   (0-30 pts) — closer to 0.35 target = better risk/reward
+          Value   (0-25 pts) — delta per dollar: more directional bang for the buck
+          DTE     (0-20 pts) — 7-21 DTE sweet spot (enough time, manageable decay)
+          Premium (0-15 pts) — $0.50-$5.00 range ideal for monthly-window options
+          Spread  (0-10 pts) — tighter bid/ask = less slippage
         """
         if not result.success:
             return 0.0
 
         score = 0.0
 
-        # Delta score — closer to 0.35 is better risk/reward
+        # Delta score — closer to 0.35 target = better risk/reward
         if result.delta is not None:
             dist = abs(abs(result.delta) - TARGET_DELTA)
-            score += max(0.0, 35.0 * (1 - dist / TARGET_DELTA))
+            score += max(0.0, 30.0 * (1 - dist / TARGET_DELTA))
 
-        # Theta score — higher absolute theta = more daily decay income
-        if result.theta is not None:
-            score += min(25.0, abs(result.theta) * 200)
+        # Value score — delta per dollar spent (higher = better leverage)
+        # A $1.50 contract with 0.35 delta beats a $4.00 contract with 0.40 delta
+        if result.delta is not None and result.premium_per_contract:
+            cost_per_contract = result.premium_per_contract  # already in cents * 100
+            if cost_per_contract > 0:
+                delta_per_dollar = abs(result.delta) / (cost_per_contract / 100)
+                # Typical range: 0.05 (expensive) to 0.50 (cheap/good leverage)
+                score += min(25.0, delta_per_dollar * 80)
 
-        # DTE score — 7-10 DTE sweet spot (enough time, not too much decay)
+        # DTE score — 7-21 DTE sweet spot (enough time without overpaying for theta)
+        # Gentle falloff: 5-6 DTE = ok, 22-30 DTE = ok but less ideal
         if result.dte is not None:
-            score += max(0.0, 20.0 - abs(result.dte - 8) * 3)
+            if 7 <= result.dte <= 21:
+                score += 20.0
+            elif 5 <= result.dte < 7:
+                score += 12.0   # short but tradeable
+            elif 21 < result.dte <= 25:
+                score += 15.0   # slightly long, still good
+            elif 25 < result.dte <= 30:
+                score += 10.0   # paying more for time, less leverage
 
-        # Premium score — $0.50-$3.00 range is ideal (liquid, meaningful leverage)
+        # Premium score — wider range for monthly options
         if result.premium_per_contract is not None:
             mid = result.premium_per_contract / 100
-            if 0.50 <= mid <= 3.00:
-                score += 10.0
+            if 0.50 <= mid <= 5.00:
+                score += 15.0   # ideal range for monthly-window contracts
             elif 0.30 <= mid < 0.50:
-                score += 5.0
-            elif mid > 3.00:
-                score += 6.0
+                score += 8.0
+            elif 5.00 < mid <= 8.00:
+                score += 10.0   # pricier but still reasonable for longer DTE
+            elif mid > 8.00:
+                score += 5.0    # expensive — ties up capital
             else:
-                score += 1.0  # very cheap — likely illiquid
+                score += 1.0    # very cheap — likely illiquid
 
         # Spread score — tight spreads = cheap to enter and exit
         if result.spread_pct is not None:
             if result.spread_pct <= 0.08:
-                score += 10.0   # very tight (<8%) — institutional-grade liquidity
+                score += 10.0
             elif result.spread_pct <= 0.15:
                 score += 7.0
             elif result.spread_pct <= 0.25:
                 score += 4.0
             else:
-                score += 1.0    # wide but passed filter — acceptable
+                score += 1.0
 
-        return round(score, 2)
+            if result.spread_pct > 0.15:
+                score -= 5
+
+        return max(0, round(score, 2))
 
     def place_winner(self, result: ExecutionResult) -> ExecutionResult:
         """
@@ -160,17 +179,17 @@ class ExecutionAgent:
 
         # 0. Bull/bear conviction gate — require strong score alignment with trade direction
         score = decision.bull_bear_score
-        if decision.action == "buy_call" and score < 0.65:
+        if decision.action == "buy_call" and score < 0.58:
             reason = (
-                f"Weak bull conviction: score={score:.2f} (need ≥0.65 for calls). "
+                f"Weak bull conviction: score={score:.2f} (need ≥0.58 for calls). "
                 f"Score reflects insufficient directional alignment across agents."
             )
             logger.warning(f"[ExecutionAgent] {ticker}: REJECTED — {reason}")
             return ExecutionResult(ticker=ticker, action="rejected", success=False,
                                    rejection_reason=reason)
-        if decision.action == "buy_put" and score > 0.35:
+        if decision.action == "buy_put" and score > 0.42:
             reason = (
-                f"Weak bear conviction: score={score:.2f} (need ≤0.35 for puts). "
+                f"Weak bear conviction: score={score:.2f} (need ≤0.42 for puts). "
                 f"Score reflects insufficient directional alignment across agents."
             )
             logger.warning(f"[ExecutionAgent] {ticker}: REJECTED — {reason}")
@@ -213,11 +232,12 @@ class ExecutionAgent:
 
         total_cost = contract["midpoint"] * 100 * contracts
 
+        delta_str = f"{contract['delta']:+.3f}" if contract['delta'] is not None else "N/A"
         logger.info(
             f"[ExecutionAgent] {ticker}: APPROVED — {decision.action} | "
             f"symbol={contract['symbol']} | strike={contract['strike']} | "
             f"expiry={contract['expiry']} | DTE={contract['dte']} | "
-            f"Δ={contract['delta']:+.3f} | premium=${contract['midpoint']:.2f} | "
+            f"Δ={delta_str} | premium=${contract['midpoint']:.2f} | "
             f"spread={contract['spread_pct']:.1%} | "
             f"contracts={contracts} | total=${total_cost:.2f}"
         )
@@ -241,6 +261,8 @@ class ExecutionAgent:
         )
 
         result.score = self.score_result(result)
+        result.limit_price = round(contract["midpoint"] * 1.02, 2)
+        logger.info(f"[ExecutionAgent] {ticker}: limit_price=${result.limit_price:.2f}")
 
         if dry_run:
             logger.info(f"[ExecutionAgent] DRY RUN — order NOT submitted (score={result.score:.1f})")
@@ -306,6 +328,12 @@ class ExecutionAgent:
         pool = pool[(pool["bid"] > MIN_PREMIUM) | (pool["close_price"] > MIN_PREMIUM)]
         if pool.empty:
             return None
+
+        # Filter by open interest / volume for liquidity
+        if "open_interest" in pool.columns:
+            pool = pool[(pool["open_interest"] >= 100) | (pool.get("volume", 0) >= 10)]
+            if pool.empty:
+                return None
 
         today = date.today()
         pool["dte"] = pool["expiry"].apply(

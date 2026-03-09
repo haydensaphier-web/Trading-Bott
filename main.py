@@ -24,16 +24,18 @@ from utils.logger import get_logger
 logger = get_logger(__name__)
 ET = ZoneInfo("America/New_York")
 
-# Sector selection cached daily — picked once at 9:35, reused for all 4 scans
+# Sector selection cached daily — picked once before first scan, reused for all scans
 _sector_cache: dict = {"date": None, "selection": None}
 
 # Single tracker instance — persists across all scans in a session
 _tracker = PerformanceTracker()
 
-# 3 scans per day — spaced to avoid overlap, bot runs ~10s each then stops
+# 5 scans per day — more opportunities without overlapping
 SCAN_TIMES = [
     (9, 45),   # After open settles — direction established
+    (10, 30),  # Late morning — early momentum confirmed
     (12, 0),   # Midday — morning trend confirmed
+    (13, 15),  # Early afternoon — post-lunch reversal or continuation
     (14, 30),  # Power hour setup — 90 min before close
 ]
 
@@ -103,23 +105,24 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False):
         result.score = execution_agent.score_result(result)
         analyzed.append((decision, result))
 
-    # ── Pick the single best trade this period ──
+    # ── Pick the top 2 trades this period (if quality is there) ──
+    MAX_TRADES_PER_SCAN = 2
     candidates = [(d, r) for d, r in analyzed if r.success]
-    winner_decision, winner_result = None, None
-    if candidates:
-        winner_decision, winner_result = max(candidates, key=lambda x: x[1].score)
+    candidates.sort(key=lambda x: x[1].score, reverse=True)
+    winners = candidates[:MAX_TRADES_PER_SCAN]
+    winner_tickers = {d.ticker for d, r in winners}
+    for wd, wr in winners:
         logger.info(
-            f"[Main] Best trade: {winner_result.ticker} | score={winner_result.score:.1f} | "
-            f"Δ={winner_result.delta} | DTE={winner_result.dte} | "
-            f"premium=${winner_result.premium_per_contract}"
+            f"[Main] Selected trade: {wr.ticker} | score={wr.score:.1f} | "
+            f"Δ={wr.delta} | DTE={wr.dte} | "
+            f"premium=${wr.premium_per_contract}"
         )
 
-    # ── Build entries — execute only the winner ──
+    # ── Build entries — execute only the winners ──
     entries = []
     placed = 0
     for decision, result in analyzed:
-        is_winner = (winner_result is not None and decision.ticker == winner_result.ticker
-                     and result.success)
+        is_winner = (decision.ticker in winner_tickers and result.success)
 
         if is_winner and not dry_run:
             result = execution_agent.place_winner(result)
@@ -127,7 +130,7 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False):
         if is_winner and result.success:
             placed += 1
             logger.info(
-                f"[Main] Executed winner: {result.ticker} {result.action} | "
+                f"[Main] Executed: {result.ticker} {result.action} | "
                 f"symbol={result.option_symbol} | contracts={result.contracts} | "
                 f"cost=${result.total_cost} | score={result.score:.1f}"
             )
@@ -138,17 +141,18 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False):
                     option_symbol=result.option_symbol,
                     contracts=result.contracts,
                     premium=result.premium_per_contract or 0.0,
-                    signals=winner_decision.signals,
-                    bull_bear_score=winner_decision.bull_bear_score,
+                    signals=decision.signals,
+                    bull_bear_score=decision.bull_bear_score,
                 )
         elif result.success and not is_winner:
-            # Runner-up — was valid but not the best this period
+            # Runner-up — was valid but not selected
+            best_ticker = winners[0][1].ticker if winners else "none"
+            best_score = winners[0][1].score if winners else 0
             result.action = "passed"
             result.success = False
             result.rejection_reason = (
                 f"Runner-up (score {result.score:.1f}) — "
-                f"{winner_result.ticker} selected as best trade this period "
-                f"(score {winner_result.score:.1f})"
+                f"top {MAX_TRADES_PER_SCAN} trades already selected"
             )
             logger.info(f"[Main] Passed: {result.ticker} — runner-up score={result.score:.1f}")
         elif result.action == "rejected":
@@ -214,7 +218,20 @@ async def eod_monitor(dry_run: bool = False):
         for pos in positions:
             _tracker.record_close(pos.symbol, float(pos.unrealized_plpc), "eod")
     order_mgr.close_all_positions(dry_run=dry_run)
+
+    # Run EOD learning — optimize risk params based on all trade history
+    risk_params = _tracker.run_eod_learning()
+    logger.info(
+        f"[Main] EOD learning applied — "
+        f"BE={risk_params.get('breakeven_threshold', 0):.0%} "
+        f"SL={risk_params.get('stop_loss_pct', 0):.0%} "
+        f"TP={risk_params.get('take_profit_pct', 0):.0%}"
+    )
+    for note in risk_params.get("learning_notes", []):
+        logger.info(f"[Main] Learning insight: {note}")
+
     stats = _tracker.get_daily_stats()
+    stats["risk_params"] = risk_params
     await asyncio.to_thread(alerts_agent.send_eod_recap, positions, dry_run, stats)
 
 

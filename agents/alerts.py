@@ -80,6 +80,21 @@ class AlertsAgent:
         mode      = "DRY RUN" if dry_run else "LIVE"
         scan_lbl  = "9:45 AM OPEN" if opening_scan else now.strftime("%-I:%M %p")
         executed  = [e for e in entries if e.result.success]
+
+        # No trades executed — log it and skip the full email
+        if not executed:
+            logger.info(f"[AlertsAgent] {scan_lbl} scan — no trades executed ({len(entries)} analyzed, all skipped)")
+            self._write_log({
+                "type":        "scan_recap",
+                "timestamp":   now.isoformat(),
+                "dry_run":     dry_run,
+                "sector":      sector,
+                "sector_bias": sector_bias,
+                "counts":      {"executed": 0, "passed": 0, "skipped": len(entries), "rejected": 0},
+                "entries":     [self._build_log_entry(e) for e in entries],
+            })
+            return
+
         passed    = [e for e in entries if e.result.action == "passed"]
         skipped   = [e for e in entries if e.result.action == "skip"]
         rejected  = [e for e in entries if e.result.action == "rejected"]
@@ -123,9 +138,17 @@ class AlertsAgent:
             stats_parts.append((f"${deployed:,.0f}", "DEPLOYED", C["accent"]))
         html += _stat_row(stats_parts)
 
-        # ── Per-ticker cards ──
-        for i, entry in enumerate(entries, 1):
-            html += _ticker_card(i, entry)
+        # ── Per-ticker cards — full detail only for executed trades ──
+        card_num = 0
+        for entry in entries:
+            if entry.result.success:
+                card_num += 1
+                html += _ticker_card(card_num, entry)
+
+        # ── Compact summary for non-executed tickers ──
+        non_executed = [e for e in entries if not e.result.success]
+        if non_executed:
+            html += _compact_summary(non_executed)
 
         # ── Footer summary ──
         html += _footer(now)
@@ -144,33 +167,7 @@ class AlertsAgent:
                 "rejected": len(rejected),
             },
             "entries": [
-                {
-                    "ticker":           e.decision.ticker,
-                    "action":           e.decision.action,
-                    "status":           (
-                        "executed" if e.result.success else
-                        e.result.action if e.result.action in ("passed","rejected","skip") else "skip"
-                    ),
-                    "bb_score":         e.decision.bull_bear_score,
-                    "score_summary":    e.decision.score_summary or "",
-                    "contract_score":   e.score,
-                    "option_symbol":    e.result.option_symbol,
-                    "strike":           e.result.strike,
-                    "expiry":           str(e.result.expiry) if e.result.expiry else None,
-                    "dte":              e.result.dte,
-                    "premium":          (e.result.premium_per_contract or 0) / 100
-                                        if e.result.premium_per_contract else None,
-                    "delta":            e.result.delta,
-                    "gamma":            e.result.gamma,
-                    "theta":            e.result.theta,
-                    "vega":             e.result.vega,
-                    "spread_pct":       e.result.spread_pct,
-                    "contracts":        e.result.contracts,
-                    "total_cost":       e.result.total_cost,
-                    "rejection_reason": e.result.rejection_reason,
-                    "reasoning":        e.decision.reasoning or "",
-                    "signals":          dict(e.decision.signals) if e.decision.signals else {},
-                }
+                self._build_log_entry(e)
                 for e in entries
             ],
         })
@@ -232,6 +229,7 @@ class AlertsAgent:
                     <td style="color:{C['text']};font-size:13px;">{s.target_threshold:.1%}</td>
                     {'<td style="color:'+C['muted']+';font-size:12px;">DTE</td><td style="color:'+C['text']+';font-size:13px;">'+str(s.dte)+'</td>' if s.dte is not None else ''}
                   </tr>
+                  {('<tr><td style="color:'+C['muted']+';font-size:12px;">Momentum</td><td style="color:'+C['text']+';font-size:13px;">'+str(getattr(s, 'momentum', ''))+'</td><td style="color:'+C['muted']+';font-size:12px;">Velocity</td><td style="color:'+C['text']+';font-size:13px;">'+(f"{getattr(s, 'velocity', 0):+.2%}" if getattr(s, 'velocity', None) else 'n/a')+'</td><td style="color:'+C['muted']+';font-size:12px;">Peak</td><td style="color:'+C['text']+';font-size:13px;">'+(f"{getattr(s, 'peak_pnl', 0):+.1%}" if getattr(s, 'peak_pnl', None) else 'n/a')+'</td></tr>' if getattr(s, 'momentum', None) else '')}
                 </table>
                 <div style="margin-top:10px;padding:10px;background:{C['bg']};border-radius:6px;
                             color:{C['muted']};font-size:12px;line-height:1.5;">
@@ -255,6 +253,9 @@ class AlertsAgent:
                     "stop_threshold":   s.stop_threshold,
                     "target_threshold": s.target_threshold,
                     "dte":              s.dte,
+                    "momentum":         getattr(s, "momentum", None),
+                    "velocity":         getattr(s, "velocity", None),
+                    "peak_pnl":         getattr(s, "peak_pnl", None),
                     "reasoning":        s.reasoning,
                 }
                 for s in signals
@@ -357,6 +358,45 @@ class AlertsAgent:
             "stats": stats,
         })
         self._send(subject, html)
+
+    @staticmethod
+    def _build_log_entry(e: ScanEntry) -> dict:
+        """Full detail for executed trades, compact for everything else."""
+        status = (
+            "executed" if e.result.success else
+            e.result.action if e.result.action in ("passed", "rejected", "skip") else "skip"
+        )
+        base = {
+            "ticker": e.decision.ticker,
+            "action": e.decision.action,
+            "status": status,
+            "bb_score": e.decision.bull_bear_score,
+            "reasoning": (e.decision.reasoning or "")[:120],
+        }
+        if status != "executed":
+            base["rejection_reason"] = e.result.rejection_reason
+            return base
+        # Full detail for executed trades
+        base.update({
+            "score_summary":    e.decision.score_summary or "",
+            "contract_score":   e.score,
+            "option_symbol":    e.result.option_symbol,
+            "strike":           e.result.strike,
+            "expiry":           str(e.result.expiry) if e.result.expiry else None,
+            "dte":              e.result.dte,
+            "premium":          (e.result.premium_per_contract or 0) / 100
+                                if e.result.premium_per_contract else None,
+            "delta":            e.result.delta,
+            "gamma":            e.result.gamma,
+            "theta":            e.result.theta,
+            "vega":             e.result.vega,
+            "spread_pct":       e.result.spread_pct,
+            "contracts":        e.result.contracts,
+            "total_cost":       e.result.total_cost,
+            "reasoning":        e.decision.reasoning or "",
+            "signals":          dict(e.decision.signals) if e.decision.signals else {},
+        })
+        return base
 
     # ── JSON log (feeds dashboard) ─────────────────────────────────────────────
 
@@ -822,3 +862,36 @@ def _bb_label(score: float) -> str:
     if score >= 0.35: return "SLIGHTLY BEAR"
     if score >= 0.20: return "BEARISH"
     return "STRONG BEAR"
+
+
+def _compact_summary(entries: list) -> str:
+    """One-line-per-ticker summary for skipped/rejected/passed trades."""
+    rows = ""
+    for e in entries:
+        d, r = e.decision, e.result
+        status = r.action.upper() if r.action in ("skip", "rejected", "passed") else "SKIP"
+        status_color = {
+            "SKIP": C["muted"], "REJECTED": C["red"], "PASSED": C["orange"],
+        }.get(status, C["muted"])
+        reason = (r.rejection_reason or d.reasoning or "")[:80]
+        rows += f"""
+        <tr style="border-bottom:1px solid {C['border']};">
+          <td style="color:{C['white']};font-family:monospace;font-size:13px;
+                     padding:8px 12px;">{d.ticker}</td>
+          <td style="padding:8px 4px;">
+            <span style="color:{status_color};font-size:11px;font-weight:700;">{status}</span>
+          </td>
+          <td style="color:{C['muted']};font-size:11px;padding:8px 12px;
+                     max-width:300px;overflow:hidden;text-overflow:ellipsis;
+                     white-space:nowrap;">{reason}</td>
+        </tr>"""
+
+    return f"""
+<tr><td style="background:{C['card']};border:1px solid {C['border']};
+               border-radius:10px;padding:16px;margin-bottom:10px;">
+  <div style="color:{C['muted']};font-size:10px;font-weight:700;
+              letter-spacing:1px;margin-bottom:10px;">OTHER TICKERS</div>
+  <table width="100%" cellpadding="0" cellspacing="0">{rows}</table>
+</td></tr>
+<tr><td style="height:10px;"></td></tr>
+"""

@@ -11,29 +11,39 @@ from utils.logger import get_logger
 logger = get_logger(__name__)
 
 SECTOR_PROMPT = """\
-You are a quant strategist selecting the optimal sector for single-leg options trading \
+You are a quant strategist selecting tickers for single-leg options trading \
 (long calls or long puts only — no spreads) over the next 7-14 days.
 
 Criteria for selection (in order of importance):
-1. DIRECTIONAL CLARITY — sector must have a clear bull or bear bias, not choppy/sideways
+1. DIRECTIONAL CLARITY — tickers must have a clear bull or bear bias, not choppy/sideways
 2. CATALYST PRESENCE — upcoming earnings, macro data, policy decisions, regulatory events
-3. OPTIONS LIQUIDITY — sector must have tickers with high open interest, tight bid/ask spreads
-4. VOLATILITY EXPECTATION — elevated but not extreme IV (we buy premium, so IV < 80 rank)
-5. TREND ALIGNMENT — prefer sectors with clear EMA structure (trending, not ranging)
+3. OPTIONS LIQUIDITY — tickers must have high open interest, tight bid/ask spreads
+4. MODERATE VOLATILITY — we BUY premium, so avoid stocks with extremely elevated IV.
+   Prefer stocks where IV is moderate (not in a post-earnings or panic spike).
+   Tech/growth stocks naturally have higher IV — that's fine. Avoid IV blowouts.
+5. TREND ALIGNMENT — prefer tickers with clear EMA structure (trending, not ranging)
 
-Select 5 tickers that are:
+IMPORTANT: You MUST diversify across AT LEAST 2-3 different sectors. Do NOT put all 12 tickers \
+in one sector — if that sector has elevated IV, we'd skip everything. Mix sectors like:
+  - 4-5 from the primary hot sector (strongest catalyst/trend)
+  - 3-4 from a secondary sector with different dynamics
+  - 2-3 from a stable/defensive sector (healthcare, consumer staples, utilities, financials)
+    to ensure we always have some lower-IV tradeable names
+
+Select 12 tickers that are:
 - Highly liquid and optionable (S&P 500 components or major sector ETFs preferred)
 - Currently trading with clear directional bias and upcoming catalysts
 - Avoid tickers near earnings if IV is already elevated (we'd be paying too much premium)
+- Include sector ETFs (XLF, XLE, XLV, XLK, XLI, etc.) as they tend to have lower IV
 
-CRITICAL: Use official US exchange ticker symbols only (e.g. NVDA, AVGO, INTC, MSFT, TSLA).
+CRITICAL: Use official US exchange ticker symbols only (e.g. NVDA, AVGO, INTC, MSFT, TSLA, XLF, XLE).
 Do NOT use company names, full names, or non-US symbols. Each ticker must be a valid Alpaca-tradable symbol.
 
 Respond with valid JSON only:
 {
-  "sector": "<sector name>",
-  "reasoning": "<2-3 sentences: why this sector, what catalyst, and why good for single-leg options>",
-  "tickers": ["TICK1", "TICK2", "TICK3", "TICK4", "TICK5"],
+  "sector": "<primary sector name> + <secondary sector>",
+  "reasoning": "<2-3 sentences: why these sectors, what catalysts, and why good for single-leg options>",
+  "tickers": ["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "T10", "T11", "T12"],
   "bias": "bull" | "bear" | "neutral"
 }
 """
@@ -68,7 +78,7 @@ class SectorSelectorAgent:
             selection = SectorSelection(
                 sector=data["sector"],
                 reasoning=data["reasoning"],
-                tickers=data["tickers"][:5],
+                tickers=data["tickers"][:12],
                 bias=data.get("bias", "neutral"),
             )
             logger.info(

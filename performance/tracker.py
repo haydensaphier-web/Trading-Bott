@@ -9,18 +9,21 @@ Files written to trading_bot/performance/:
   weights.json  — current adaptive weights + per-trade adjustment log
 
 Weight adjustment logic:
-  After each closed trade, each agent is scored +1 (correct) or -1 (wrong)
-  based on whether its signal aligned with the profitable direction.
+  After each closed trade, each agent is scored with a confidence-weighted
+  alignment value (float) based on whether its signal aligned with the
+  profitable direction.
     buy_call + win  → bullish signals were correct
     buy_put  + win  → bearish signals were correct
     buy_call + loss → bullish signals were wrong
     buy_put  + loss → bearish signals were wrong
   Neutral signals (e.g. sentiment ~0, options=sell_spread) score 0 — no adjustment.
-  Weights are shifted by LEARNING_RATE per correct/incorrect signal,
-  normalized to sum to 1.0, then clamped to [MIN_WEIGHT, MAX_WEIGHT].
+  Learning rate is adaptive: decays with experience, boosted on loss streaks,
+  reduced on win streaks. Weight updates are scaled by P&L magnitude.
+  Regime detection (bull/bear/neutral) provides bonus adjustments to relevant agents.
 """
 
 import json
+import math
 import os
 from datetime import date, datetime
 from typing import Optional
@@ -35,6 +38,7 @@ ET = ZoneInfo("America/New_York")
 _BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
 TRADES_FILE  = os.path.join(_BASE_DIR, "trades.json")
 WEIGHTS_FILE = os.path.join(_BASE_DIR, "weights.json")
+RISK_PARAMS_FILE = os.path.join(_BASE_DIR, "risk_params.json")
 
 DEFAULT_WEIGHTS: dict[str, float] = {
     "technical":    0.30,
@@ -43,9 +47,25 @@ DEFAULT_WEIGHTS: dict[str, float] = {
     "llm_analysis": 0.30,
 }
 
-LEARNING_RATE = 0.08   # fractional weight shift per closed trade
-MIN_WEIGHT    = 0.05   # floor  — agent is never fully ignored
-MAX_WEIGHT    = 0.60   # ceiling — no single agent dominates
+BASE_LR       = 0.12    # base learning rate, decays with experience
+MIN_WEIGHT    = 0.05    # floor  — agent is never fully ignored
+MAX_WEIGHT    = 0.60    # ceiling — no single agent dominates
+
+MAX_TRADES_HISTORY  = 500
+MAX_WEIGHT_HISTORY  = 500
+
+# Default risk parameters — overridden by learned values in risk_params.json
+DEFAULT_RISK_PARAMS: dict = {
+    "breakeven_threshold": 0.05,     # don't stop winners below this gain %
+    "breakeven_min_checks": 3,       # must have been checked N times before breakeven stop
+    "stop_loss_pct": -0.40,
+    "take_profit_pct": 0.75,
+    "trail_trigger_ratio": 0.52,
+    "eod_tp_scale": {15: 0.30, 14: 0.45},
+    "dte_stop_tighten": {1: -0.20, 2: -0.25, 3: -0.30, 5: -0.35},
+    "last_updated": None,
+    "learning_notes": [],
+}
 
 
 class PerformanceTracker:
@@ -56,6 +76,9 @@ class PerformanceTracker:
         self._wdata   = self._load_json(
             WEIGHTS_FILE,
             default={"weights": DEFAULT_WEIGHTS.copy(), "history": []},
+        )
+        self._risk_params = self._load_json(
+            RISK_PARAMS_FILE, default=DEFAULT_RISK_PARAMS.copy(),
         )
 
     # ── Public API ─────────────────────────────────────────────────────────────
@@ -71,8 +94,10 @@ class PerformanceTracker:
         bull_bear_score: float,
     ):
         """Save a newly opened trade with its agent signals."""
+        closed_count = sum(1 for t in self._trades if t["closed"])
         trade = {
             "id":            f"{option_symbol}_{datetime.now(ET).strftime('%Y%m%d%H%M%S')}",
+            "trade_number":  closed_count + len([t for t in self._trades if not t["closed"]]) + 1,
             "ticker":        ticker,
             "action":        action,
             "option_symbol": option_symbol,
@@ -89,6 +114,7 @@ class PerformanceTracker:
             "close_date":    None,
         }
         self._trades.append(trade)
+        self._cap_trades()
         self._save_json(TRADES_FILE, self._trades)
         logger.info(
             f"[Tracker] Opened: {option_symbol} | {action} | {contracts} contracts"
@@ -131,21 +157,291 @@ class PerformanceTracker:
 
         all_closed   = [t for t in self._trades if t["closed"] and t["pnl_pct"] is not None]
         all_wins     = [t for t in all_closed if t["outcome"] == "win"]
+        all_losses   = [t for t in all_closed if t["outcome"] == "loss"]
+
+        # P&L series for advanced stats
+        pnl_series  = [t["pnl_pct"] for t in all_closed]
+        win_pnls    = [t["pnl_pct"] for t in all_wins]
+        loss_pnls   = [t["pnl_pct"] for t in all_losses]
+
+        # Sharpe ratio (annualized, assume 252 trading days)
+        sharpe_ratio = 0.0
+        if len(pnl_series) >= 2:
+            mean_pnl = sum(pnl_series) / len(pnl_series)
+            variance = sum((p - mean_pnl) ** 2 for p in pnl_series) / (len(pnl_series) - 1)
+            std_pnl  = math.sqrt(variance)
+            if std_pnl > 0:
+                sharpe_ratio = (mean_pnl / std_pnl) * math.sqrt(252)
+
+        # Max drawdown (peak-to-trough in cumulative P&L)
+        max_drawdown = 0.0
+        if pnl_series:
+            cumulative = 0.0
+            peak       = 0.0
+            for pnl in pnl_series:
+                cumulative += pnl
+                if cumulative > peak:
+                    peak = cumulative
+                dd = peak - cumulative
+                if dd > max_drawdown:
+                    max_drawdown = dd
+
+        # Profit factor
+        sum_wins   = sum(win_pnls) if win_pnls else 0.0
+        sum_losses = sum(abs(p) for p in loss_pnls) if loss_pnls else 0.0
+        profit_factor = (sum_wins / sum_losses) if sum_losses > 0 else (float("inf") if sum_wins > 0 else 0.0)
+
+        # Averages
+        avg_win_pct  = _avg(win_pnls)
+        avg_loss_pct = _avg(loss_pnls)
+
+        # Streaks
+        win_streak, loss_streak = _current_streaks(all_closed)
+
+        # Expectancy
+        win_rate  = len(all_wins) / len(all_closed) if all_closed else 0.0
+        loss_rate = 1.0 - win_rate
+        expectancy = (win_rate * avg_win_pct) - (loss_rate * abs(avg_loss_pct))
+
+        # Regime
+        regime = _detect_regime(all_closed)
+
+        # Trades today detail
+        trades_today_detail = [
+            {
+                "ticker":   t.get("ticker", ""),
+                "action":   t.get("action", ""),
+                "pnl_pct":  t.get("pnl_pct", 0.0),
+                "reason":   t.get("close_reason", ""),
+            }
+            for t in today_closed
+        ]
 
         return {
-            "today_opened":     len(today_opened),
-            "today_closed":     len(today_closed),
-            "today_wins":       len(wins),
-            "today_losses":     len(losses),
-            "today_avg_win":    _avg([t["pnl_pct"] for t in wins]),
-            "today_avg_loss":   _avg([t["pnl_pct"] for t in losses]),
-            "all_time_trades":  len(all_closed),
-            "all_time_wins":    len(all_wins),
-            "all_time_winrate": len(all_wins) / len(all_closed) if all_closed else 0.0,
-            "current_weights":  self.get_weights(),
-            "today_trades":     today_closed,
-            "weight_history":   self._wdata["history"][-5:],  # last 5 adjustments
+            "today_opened":       len(today_opened),
+            "today_closed":       len(today_closed),
+            "today_wins":         len(wins),
+            "today_losses":       len(losses),
+            "today_avg_win":      _avg([t["pnl_pct"] for t in wins]),
+            "today_avg_loss":     _avg([t["pnl_pct"] for t in losses]),
+            "all_time_trades":    len(all_closed),
+            "all_time_wins":      len(all_wins),
+            "all_time_winrate":   len(all_wins) / len(all_closed) if all_closed else 0.0,
+            "current_weights":    self.get_weights(),
+            "today_trades":       today_closed,
+            "weight_history":     self._wdata["history"][-5:],
+            "sharpe_ratio":       round(sharpe_ratio, 4),
+            "max_drawdown":       round(max_drawdown, 4),
+            "profit_factor":      round(profit_factor, 4) if profit_factor != float("inf") else "inf",
+            "avg_win_pct":        round(avg_win_pct, 4),
+            "avg_loss_pct":       round(avg_loss_pct, 4),
+            "win_streak":         win_streak,
+            "loss_streak":        loss_streak,
+            "expectancy":         round(expectancy, 4),
+            "total_pnl_pct":      round(sum(pnl_series), 4) if pnl_series else 0.0,
+            "regime":             regime,
+            "trades_today_detail": trades_today_detail,
         }
+
+    def get_risk_params(self) -> dict:
+        """Return current adaptive risk parameters for the RiskManagementAgent."""
+        return self._risk_params.copy()
+
+    def run_eod_learning(self) -> dict:
+        """
+        End-of-day learning: analyze all historical trades and optimize risk
+        parameters. Called after EOD close so all today's trades are recorded.
+
+        Optimizes:
+          1. Breakeven threshold — stop killing winners too early
+          2. Stop-loss level — based on actual loss distribution
+          3. Take-profit level — based on actual win distribution
+          4. Trail trigger — when to start protecting gains
+        Returns the updated risk params dict.
+        """
+        all_closed = [t for t in self._trades if t["closed"] and t["pnl_pct"] is not None]
+        if len(all_closed) < 3:
+            logger.info("[Tracker] EOD learning: not enough trades yet for optimization")
+            return self._risk_params
+
+        wins  = [t for t in all_closed if t["outcome"] == "win"]
+        losses = [t for t in all_closed if t["outcome"] == "loss"]
+        notes = []
+
+        # ── 1. Optimize breakeven threshold ──────────────────────────────────
+        # Problem: stopping winners at +1-5% kills upside.
+        # Solution: analyze wins that were stopped via "stop" with small gains.
+        # If most "stop" wins are tiny, the breakeven threshold is too aggressive.
+        stop_wins = [t for t in wins if t.get("close_reason") == "stop"]
+        target_wins = [t for t in wins if t.get("close_reason") == "target"]
+        eod_wins = [t for t in wins if t.get("close_reason") == "eod"]
+
+        # Current breakeven threshold
+        old_be = self._risk_params.get("breakeven_threshold", 0.05)
+
+        if stop_wins:
+            avg_stop_win = _avg([t["pnl_pct"] for t in stop_wins])
+            max_stop_win = max(t["pnl_pct"] for t in stop_wins)
+
+            # If stop wins average less than 5%, breakeven is choking winners
+            # Raise the threshold so small gains aren't closed prematurely
+            if avg_stop_win < 0.08:
+                # Raise breakeven: let winners breathe more
+                # Use the 75th percentile of stop-win P&L as new threshold
+                sorted_pnls = sorted([t["pnl_pct"] for t in stop_wins])
+                p75_idx = int(len(sorted_pnls) * 0.75)
+                new_be = max(sorted_pnls[p75_idx] + 0.02, 0.08)
+                new_be = min(new_be, 0.20)  # cap at 20%
+                notes.append(
+                    f"Breakeven raised {old_be:.0%} → {new_be:.0%}: "
+                    f"stop-wins avg {avg_stop_win:.1%} (too small), "
+                    f"max {max_stop_win:.1%}"
+                )
+            elif avg_stop_win > 0.15 and len(target_wins) > len(stop_wins):
+                # Stop wins are healthy and targets are hitting — slightly lower
+                new_be = max(old_be - 0.02, 0.05)
+                notes.append(
+                    f"Breakeven lowered {old_be:.0%} → {new_be:.0%}: "
+                    f"stop-wins healthy at {avg_stop_win:.1%}"
+                )
+            else:
+                new_be = old_be
+        else:
+            # No stop wins at all — keep current or use default
+            new_be = max(old_be, 0.08)
+            if new_be != old_be:
+                notes.append(f"Breakeven raised to {new_be:.0%} (no stop-wins to analyze)")
+
+        # ── 2. Optimize stop-loss ────────────────────────────────────────────
+        # Look at loss distribution to set stop where we cut most losses
+        # but don't stop out positions that would have recovered
+        old_sl = self._risk_params.get("stop_loss_pct", -0.40)
+
+        if losses:
+            loss_pnls = sorted([t["pnl_pct"] for t in losses])
+            avg_loss = _avg(loss_pnls)
+            median_loss = loss_pnls[len(loss_pnls) // 2]
+
+            # If average loss is much worse than stop level, stops aren't triggering
+            # fast enough (positions gap through stops) — tighten
+            if avg_loss < old_sl - 0.10:
+                new_sl = max(old_sl + 0.05, -0.50)  # tighten by 5%
+                notes.append(
+                    f"Stop tightened {old_sl:.0%} → {new_sl:.0%}: "
+                    f"avg loss {avg_loss:.1%} gaps through stop"
+                )
+            # If most losses cluster well above the stop, we might be stopping
+            # too early — loosen slightly to give positions room
+            elif median_loss > old_sl + 0.10 and len(wins) > len(losses):
+                new_sl = max(old_sl - 0.03, -0.55)  # loosen by 3%
+                notes.append(
+                    f"Stop loosened {old_sl:.0%} → {new_sl:.0%}: "
+                    f"median loss {median_loss:.1%} above stop, win rate positive"
+                )
+            else:
+                new_sl = old_sl
+        else:
+            new_sl = old_sl
+
+        # ── 3. Optimize take-profit ──────────────────────────────────────────
+        old_tp = self._risk_params.get("take_profit_pct", 0.75)
+
+        if target_wins:
+            avg_target = _avg([t["pnl_pct"] for t in target_wins])
+            # If targets are consistently hit, maybe we can reach higher
+            if len(target_wins) >= 3 and avg_target >= old_tp * 0.9:
+                new_tp = min(old_tp + 0.05, 1.50)  # raise target by 5%
+                notes.append(
+                    f"Target raised {old_tp:.0%} → {new_tp:.0%}: "
+                    f"hitting targets consistently ({len(target_wins)} hits, avg {avg_target:.1%})"
+                )
+            else:
+                new_tp = old_tp
+        elif wins and not target_wins:
+            # No target wins — all wins are from stops/eod with small gains
+            # Lower target to actually capture some profits
+            max_win = max(t["pnl_pct"] for t in wins)
+            if max_win < old_tp * 0.5:
+                new_tp = max(max_win * 1.5, 0.30)  # set target at 1.5x best win
+                new_tp = min(new_tp, old_tp)  # never raise from this path
+                notes.append(
+                    f"Target lowered {old_tp:.0%} → {new_tp:.0%}: "
+                    f"no target hits, best win was {max_win:.1%}"
+                )
+            else:
+                new_tp = old_tp
+        else:
+            new_tp = old_tp
+
+        # ── 4. Optimize trail trigger ────────────────────────────────────────
+        # Trail should kick in once we have meaningful gains to protect
+        old_trail = self._risk_params.get("trail_trigger_ratio", 0.52)
+
+        if wins:
+            win_pnls = sorted([t["pnl_pct"] for t in wins])
+            # If most wins are small, lower trail to protect them earlier
+            median_win = win_pnls[len(win_pnls) // 2]
+            if median_win < 0.10:
+                new_trail = max(old_trail - 0.05, 0.30)
+                notes.append(
+                    f"Trail trigger lowered {old_trail:.0%} → {new_trail:.0%}: "
+                    f"median win only {median_win:.1%}"
+                )
+            elif median_win > 0.30:
+                new_trail = min(old_trail + 0.03, 0.65)
+                notes.append(
+                    f"Trail trigger raised {old_trail:.0%} → {new_trail:.0%}: "
+                    f"median win healthy {median_win:.1%}"
+                )
+            else:
+                new_trail = old_trail
+        else:
+            new_trail = old_trail
+
+        # ── 5. Win/loss asymmetry check ──────────────────────────────────────
+        if wins and losses:
+            avg_win = _avg([t["pnl_pct"] for t in wins])
+            avg_loss = _avg([abs(t["pnl_pct"]) for t in losses])
+            if avg_loss > avg_win * 3:
+                # Losses are 3x+ larger than wins — critical asymmetry
+                notes.append(
+                    f"CRITICAL: Loss/win asymmetry — avg loss {avg_loss:.1%} "
+                    f"vs avg win {avg_win:.1%} ({avg_loss/avg_win:.1f}x). "
+                    f"Tightening stops and raising breakeven."
+                )
+                new_sl = max(new_sl + 0.05, old_sl + 0.05)
+                new_sl = max(new_sl, -0.50)
+                new_be = min(new_be + 0.03, 0.20)
+
+        # ── Save updated params ──────────────────────────────────────────────
+        self._risk_params.update({
+            "breakeven_threshold": round(new_be, 4),
+            "breakeven_min_checks": 3,
+            "stop_loss_pct": round(new_sl, 4),
+            "take_profit_pct": round(new_tp, 4),
+            "trail_trigger_ratio": round(new_trail, 4),
+            "last_updated": date.today().isoformat(),
+            "learning_notes": notes,
+            "stats_snapshot": {
+                "total_trades": len(all_closed),
+                "win_rate": len(wins) / len(all_closed),
+                "avg_win": round(_avg([t["pnl_pct"] for t in wins]), 4) if wins else 0,
+                "avg_loss": round(_avg([t["pnl_pct"] for t in losses]), 4) if losses else 0,
+                "stop_wins": len(stop_wins) if stop_wins else 0,
+                "target_wins": len(target_wins) if target_wins else 0,
+                "eod_wins": len(eod_wins) if eod_wins else 0,
+            },
+        })
+        self._save_json(RISK_PARAMS_FILE, self._risk_params)
+
+        logger.info(
+            f"[Tracker] EOD Learning complete | "
+            f"BE={new_be:.0%} SL={new_sl:.0%} TP={new_tp:.0%} trail={new_trail:.0%}"
+        )
+        for note in notes:
+            logger.info(f"[Tracker] Learning: {note}")
+
+        return self._risk_params
 
     # ── Weight adjustment ──────────────────────────────────────────────────────
 
@@ -154,16 +450,13 @@ class PerformanceTracker:
         Shift each agent's weight based on whether its signal aligned with the
         profitable direction of the just-closed trade.
 
-        Alignment scoring:
-          +1 → agent signal matched correct direction  (weight * (1 + LR))
-          -1 → agent signal opposed correct direction  (weight * (1 - LR))
-           0 → agent signal was neutral / unavailable  (no change)
-
-        After adjustment: normalize → clamp → normalize again.
+        Uses confidence-weighted alignment (float), magnitude-scaled learning
+        rate with adaptive decay, streak modifiers, and regime bonuses.
         """
         action  = trade["action"]
         outcome = trade["outcome"]
         signals = trade.get("signals", {})
+        pnl_pct = trade.get("pnl_pct", 0.0)
 
         # Determine which direction was correct
         if (action == "buy_call" and outcome == "win") or \
@@ -172,17 +465,45 @@ class PerformanceTracker:
         else:
             correct = "bear"
 
+        # Confidence-weighted alignment (float values)
         alignment = {
-            "technical":    _tech_align(signals.get("tech_direction", "neutral"), correct),
+            "technical":    _tech_align(signals.get("tech_direction", "neutral"), correct,
+                                        signals.get("tech_confidence", 0.5)),
             "sentiment":    _sentiment_align(signals.get("sentiment_score", 0.0), correct),
-            "llm_analysis": _llm_align(signals.get("llm_bias", "neutral"), correct),
+            "llm_analysis": _llm_align(signals.get("llm_bias", "neutral"), correct,
+                                        signals.get("llm_confidence", 0.5)),
             "options":      _options_align(signals.get("options_strategy", "skip"), correct),
         }
 
+        # Adaptive learning rate: decays with experience
+        closed_count = sum(1 for t in self._trades if t["closed"])
+        lr = BASE_LR * (1.0 / (1.0 + 0.02 * closed_count))
+
+        # Magnitude weighting: scale by P&L size
+        magnitude = min(abs(pnl_pct) * 2, 1.0)
+        lr *= magnitude
+
+        # Streak detection
+        all_closed = [t for t in self._trades if t["closed"] and t["pnl_pct"] is not None]
+        win_streak, loss_streak = _current_streaks(all_closed)
+        if loss_streak >= 3:
+            lr *= 1.5   # boost lr by 50% on 3+ loss streak
+        elif win_streak >= 5:
+            lr *= 0.7   # reduce lr by 30% on 5+ win streak
+
+        # Regime detection and bonus
+        regime = _detect_regime(all_closed)
+
         weights = self._wdata["weights"].copy()
         for agent, score in alignment.items():
-            if score != 0:
-                weights[agent] *= (1 + LEARNING_RATE * score)
+            if score != 0.0:
+                weights[agent] *= (1 + lr * score)
+
+        # Regime bonus: in bear regime, boost technical; in bull, boost sentiment
+        if regime == "bear":
+            weights["technical"] *= 1.10
+        elif regime == "bull":
+            weights["sentiment"] *= 1.10
 
         weights = _normalize(weights)
         weights = {k: max(MIN_WEIGHT, min(MAX_WEIGHT, v)) for k, v in weights.items()}
@@ -193,16 +514,23 @@ class PerformanceTracker:
             "date":              date.today().isoformat(),
             "trade":             trade["option_symbol"],
             "outcome":           outcome,
+            "pnl_pct":           trade.get("pnl_pct", 0.0),
             "correct_direction": correct,
             "alignment":         alignment,
+            "learning_rate":     round(lr, 6),
+            "regime":            regime,
+            "win_streak":        win_streak,
+            "loss_streak":       loss_streak,
             "weights_before":    self._wdata["weights"].copy(),
             "weights_after":     weights,
         })
         self._wdata["weights"] = weights
+        self._cap_weight_history()
         self._save_json(WEIGHTS_FILE, self._wdata)
 
         logger.info(
             f"[Tracker] Weights updated — {trade['ticker']} {outcome} ({correct} was correct) | "
+            f"lr={lr:.4f} | regime={regime} | "
             + " | ".join(f"{k}={v:.3f}" for k, v in weights.items())
         )
 
@@ -220,6 +548,14 @@ class PerformanceTracker:
                 return t
         return None
 
+    def _cap_trades(self):
+        if len(self._trades) > MAX_TRADES_HISTORY:
+            self._trades = self._trades[-MAX_TRADES_HISTORY:]
+
+    def _cap_weight_history(self):
+        if len(self._wdata["history"]) > MAX_WEIGHT_HISTORY:
+            self._wdata["history"] = self._wdata["history"][-MAX_WEIGHT_HISTORY:]
+
     @staticmethod
     def _load_json(path: str, default):
         if os.path.exists(path):
@@ -232,34 +568,42 @@ class PerformanceTracker:
 
     @staticmethod
     def _save_json(path: str, data):
-        with open(path, "w") as f:
+        tmp_path = path + ".tmp"
+        with open(tmp_path, "w") as f:
             json.dump(data, f, indent=2, default=str)
+        os.rename(tmp_path, path)
 
 
 # ── Signal alignment helpers ───────────────────────────────────────────────────
 
-def _tech_align(direction: str, correct: str) -> int:
+def _tech_align(direction: str, correct: str, confidence: float = 0.5) -> float:
+    """Confidence-weighted technical alignment."""
     if direction == "neutral":
-        return 0
-    return 1 if direction == correct else -1
+        return 0.0
+    base = 1.0 if direction == correct else -1.0
+    return base * confidence
 
 
-def _sentiment_align(score: float, correct: str) -> int:
+def _sentiment_align(score: float, correct: str) -> float:
+    """Confidence-weighted sentiment alignment (uses abs(score) as confidence)."""
     if abs(score) < 0.1:
-        return 0
-    return 1 if (score > 0) == (correct == "bull") else -1
+        return 0.0
+    base = 1.0 if (score > 0) == (correct == "bull") else -1.0
+    return base * abs(score)
 
 
-def _llm_align(bias: str, correct: str) -> int:
+def _llm_align(bias: str, correct: str, confidence: float = 0.5) -> float:
+    """Confidence-weighted LLM alignment."""
     if bias == "neutral":
-        return 0
-    return 1 if bias == correct else -1
+        return 0.0
+    base = 1.0 if bias == correct else -1.0
+    return base * confidence
 
 
-def _options_align(strategy: str, correct: str) -> int:
+def _options_align(strategy: str, correct: str) -> float:
     if strategy == "skip":
-        return 0
-    return 1 if (strategy == "buy_call") == (correct == "bull") else -1
+        return 0.0
+    return 1.0 if (strategy == "buy_call") == (correct == "bull") else -1.0
 
 
 def _normalize(weights: dict) -> dict:
@@ -276,3 +620,33 @@ def _ticker_from_occ(occ_symbol: str) -> str:
     while i < len(occ_symbol) and occ_symbol[i].isalpha():
         i += 1
     return occ_symbol[:i]
+
+
+def _current_streaks(closed_trades: list) -> tuple[int, int]:
+    """Return (current_win_streak, current_loss_streak) from most recent trades."""
+    win_streak  = 0
+    loss_streak = 0
+    for t in reversed(closed_trades):
+        if t["outcome"] == "win":
+            if loss_streak > 0:
+                break
+            win_streak += 1
+        elif t["outcome"] == "loss":
+            if win_streak > 0:
+                break
+            loss_streak += 1
+    return win_streak, loss_streak
+
+
+def _detect_regime(closed_trades: list) -> str:
+    """Look at last 20 closed trades to detect market regime."""
+    recent = closed_trades[-20:] if len(closed_trades) >= 20 else closed_trades
+    if not recent:
+        return "neutral"
+    wins = sum(1 for t in recent if t["outcome"] == "win")
+    win_rate = wins / len(recent)
+    if win_rate < 0.35:
+        return "bear"
+    elif win_rate > 0.65:
+        return "bull"
+    return "neutral"

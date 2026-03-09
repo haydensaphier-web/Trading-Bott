@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from datetime import date
 from typing import Optional
 import anthropic
@@ -16,17 +17,23 @@ from utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+_cache: dict = {}  # ticker -> (timestamp, TradeDecision)
+
 ORCHESTRATOR_SYSTEM = """\
 You are an expert options trading orchestrator. Your job is to synthesize signals from 4 specialized \
 sub-agents and make a final single-leg options trade decision.
 
 Rules:
 - ONLY trade single-leg options: buy_call or buy_put. No spreads, no straddles, no condors.
-- Only trade weekly options with 5-14 days to expiry (DTE)
+- Trade options with 5-30 days to expiry (DTE) — find the best-priced contract in that window
 - Maximum 5% of portfolio per trade
-- SKIP if IV rank > 80 (premium too expensive to buy — you will lose on IV crush)
-- Require at least 3 of 4 sub-agents to be aligned before trading
-- Volume confirmation is critical — a breakout without volume is a false signal, lean toward SKIP
+- Prefer the best-priced contract (highest delta per dollar) across the 5-30 DTE range
+- IV rank is RELATIVE to the stock's own historical volatility (IV/HV ratio), not absolute
+- For CALLS: skip if IV rank > 75 — buying calls in high IV = overpaying, IV crush kills you
+- For PUTS: skip only if IV rank > 90 — high IV often coincides with fear/selloffs, puts benefit from the move
+- Use the IV/HV ratio to gauge if options are cheap (<1.0), fair (1.0-1.3), or expensive (>1.3)
+- Require at least 2 of 4 sub-agents to be directionally aligned, with at least 1 having strong conviction (>65% confidence or clear signal)
+- Volume confirmation strengthens conviction — a breakout without volume should lower confidence, but don't skip solely on low volume if other signals are strong
 - EMA200 is the primary trend filter: do NOT buy calls below EMA200 or puts above EMA200
 - Pattern PENDING (price below neckline) is weak — do not trade on pending patterns alone
 - Always provide clear reasoning for your decision
@@ -56,13 +63,16 @@ Analysis Date: {today}
   Price vs EMA50: {price_vs_ema50} | Price vs VWAP: {price_vs_vwap} (VWAP=${vwap:.2f})
   Relative Volume: {rv:.2f}x avg | ATR: {atr_pct:.2f}% of price
   Chart Pattern: {bottom_pattern}{bottom_detail}
+  Divergence: RSI={rsi_divergence} | MACD={macd_divergence} | Head/Shoulders={hs_pattern}
+  Volatility Regime: {vol_regime}
   Weekly  S/R: support=${weekly_support} | resistance=${weekly_resistance}
   Monthly S/R: support=${monthly_support} | resistance=${monthly_resistance}
   Confluences ({confluence_count}): {confluences}
 
 [2] Options Signals:
   Strategy: {options_strategy}
-  IV Rank: {iv_rank:.1f}
+  IV Rank: {iv_rank:.1f} (relative to stock's own historical vol)
+  Current IV: {current_iv} | Historical Vol: {historical_vol} | IV/HV Ratio: {iv_hv_ratio}
   Put/Call Ratio: {pc_ratio}
   Max Pain: ${max_pain}
   Suggested Strike: ${suggested_strike}
@@ -84,7 +94,8 @@ Analysis Date: {today}
 
 === DECISION ===
 Based on the above signals, make a final single-leg trade decision (buy_call | buy_put | skip).
-Remember: volume confirmation is required for conviction. No trades on pending patterns alone.
+Trade when 2+ agents align directionally with conviction. Volume strengthens the signal but don't skip solely on low volume.
+No trades on pending patterns alone. Bias toward TRADING when signals align — skipping everything is not profitable.
 """
 
 
@@ -101,6 +112,13 @@ class Orchestrator:
 
     async def analyze_ticker(self, ticker: str) -> TradeDecision:
         """Run all 4 sub-agents concurrently, then call Claude orchestrator."""
+        # Check cache — skip re-analysis if ticker was analyzed within 5 minutes
+        if ticker in _cache:
+            cached_time, cached_decision = _cache[ticker]
+            if time.time() - cached_time < 60:
+                logger.info(f"[Orchestrator] {ticker}: returning cached result (age={time.time() - cached_time:.0f}s)")
+                return cached_decision
+
         logger.info(f"[Orchestrator] Analyzing {ticker}...")
 
         # Fetch data + run free (no-token) agents first
@@ -110,16 +128,35 @@ class Orchestrator:
 
         tech_signal, options_signal = await asyncio.gather(
             asyncio.to_thread(self._technical.run, ticker, ohlcv),
-            asyncio.to_thread(self._options_signals.run, ticker, chain, current_price),
+            asyncio.to_thread(self._options_signals.run, ticker, chain, current_price, ohlcv),
         )
 
-        # Early exit: if IV rank > threshold, skip all LLM calls — guaranteed skip
-        if options_signal.iv_rank > config.MAX_IV_RANK:
-            logger.info(f"[Orchestrator] {ticker}: IV rank {options_signal.iv_rank} > {config.MAX_IV_RANK} — skipping LLM agents")
+        # Early exit: if IV rank is extremely high AND the options agent already skipped,
+        # skip LLM calls. But if options agent found a put signal, let it through —
+        # high IV is less of an issue for puts (fear = puts move with the selloff).
+        iv_extremely_high = (
+            options_signal.iv_rank is not None
+            and options_signal.iv_rank > config.MAX_IV_RANK
+            and options_signal.strategy != "buy_put"  # let puts through in high IV
+        )
+        if iv_extremely_high:
+            iv_detail = ""
+            if options_signal.current_iv and options_signal.historical_vol:
+                iv_detail = (
+                    f" (IV={options_signal.current_iv:.0%} vs HV={options_signal.historical_vol:.0%}, "
+                    f"IV/HV={options_signal.iv_hv_ratio:.2f})"
+                )
+            logger.info(
+                f"[Orchestrator] {ticker}: IV rank {options_signal.iv_rank} > "
+                f"{config.MAX_IV_RANK}{iv_detail} — skipping LLM agents"
+            )
             return TradeDecision(
                 action="skip",
                 ticker=ticker,
-                reasoning=f"IV rank {options_signal.iv_rank:.0f} exceeds {config.MAX_IV_RANK:.0f} threshold — premium too expensive to buy",
+                reasoning=(
+                    f"IV rank {options_signal.iv_rank:.0f} exceeds {config.MAX_IV_RANK:.0f} "
+                    f"threshold{iv_detail} — premium too expensive to buy calls"
+                ),
             )
 
         # IV is acceptable — run LLM agents, orchestrator, and scoring concurrently
@@ -189,6 +226,10 @@ class Orchestrator:
             "tech_pattern":      tech_signal.indicators.get("bottom_pattern", "none"),
             "tech_pattern_conf": tech_signal.indicators.get("pattern_confirmed", False),
             "tech_confluences":  tech_signal.indicators.get("confluences", []),
+            "tech_vol_regime":      tech_signal.indicators.get("vol_regime", "normal"),
+            "tech_rsi_divergence":  tech_signal.indicators.get("rsi_divergence", "none"),
+            "tech_macd_divergence": tech_signal.indicators.get("macd_divergence", "none"),
+            "tech_hs_pattern":      tech_signal.indicators.get("hs_pattern", "none"),
             # ── Sentiment ──
             "sentiment_score":   sentiment_signal.score,
             "sentiment_summary": sentiment_signal.summary,
@@ -204,11 +245,15 @@ class Orchestrator:
             # ── Options ──
             "options_strategy":  options_signal.strategy,
             "options_iv_rank":   options_signal.iv_rank,
+            "options_current_iv":    options_signal.current_iv,
+            "options_historical_vol": options_signal.historical_vol,
+            "options_iv_hv_ratio":   options_signal.iv_hv_ratio,
             "options_pc_ratio":  options_signal.put_call_ratio,
             "options_max_pain":  options_signal.max_pain,
             "options_iv_skew":   options_signal.iv_skew,
             "options_reasoning": options_signal.reasoning,
         }
+        _cache[ticker] = (time.time(), decision)
         return decision
 
     def _call_orchestrator(
@@ -259,6 +304,9 @@ class Orchestrator:
             monthly_resistance=tech.indicators.get("monthly_resistance", "N/A"),
             options_strategy=opts.strategy,
             iv_rank=opts.iv_rank,
+            current_iv=f"{opts.current_iv:.0%}" if opts.current_iv else "N/A",
+            historical_vol=f"{opts.historical_vol:.0%}" if opts.historical_vol else "N/A",
+            iv_hv_ratio=f"{opts.iv_hv_ratio:.2f}" if opts.iv_hv_ratio else "N/A",
             pc_ratio=opts.put_call_ratio or "N/A",
             max_pain=opts.max_pain or "N/A",
             suggested_strike=opts.suggested_strike or "N/A",
@@ -268,6 +316,10 @@ class Orchestrator:
             theta=f"{opts.theta:+.3f}" if opts.theta is not None else "N/A",
             vega=f"{opts.vega:.3f}" if opts.vega is not None else "N/A",
             options_reasoning=opts.reasoning,
+            rsi_divergence=tech.indicators.get("rsi_divergence", "none"),
+            macd_divergence=tech.indicators.get("macd_divergence", "none"),
+            hs_pattern=tech.indicators.get("hs_pattern", "none"),
+            vol_regime=tech.indicators.get("vol_regime", "normal"),
             sentiment_score=sent.score,
             sentiment_summary=sent.summary,
             headline_count=sent.headline_count,
@@ -283,17 +335,13 @@ class Orchestrator:
         try:
             message = self._claude.messages.create(
                 model=config.CLAUDE_MODEL,
-                max_tokens=512,
+                max_tokens=450,
                 system=ORCHESTRATOR_SYSTEM,
                 messages=[{"role": "user", "content": user_prompt}],
             )
             raw = message.content[0].text.strip()
-            if raw.startswith("```"):
-                raw = raw.split("```")[1]
-                if raw.startswith("json"):
-                    raw = raw[4:]
-
-            data = json.loads(raw)
+            from utils.json_repair import repair_json
+            data = repair_json(raw)
 
             expiry_str = data.get("expiry")
             expiry = date.fromisoformat(expiry_str) if expiry_str else None
@@ -322,7 +370,15 @@ class Orchestrator:
 
     async def run_watchlist(self, watchlist: list[str]) -> list[TradeDecision]:
         """Analyze all tickers and return trade decisions."""
-        tasks = [self.analyze_ticker(ticker) for ticker in watchlist]
+
+        async def _analyze_with_timeout(ticker: str) -> TradeDecision:
+            try:
+                return await asyncio.wait_for(self.analyze_ticker(ticker), timeout=90)
+            except asyncio.TimeoutError:
+                logger.warning(f"[Orchestrator] {ticker}: timed out after 90s — skipping")
+                return TradeDecision(action="skip", ticker=ticker, reasoning="Analysis timed out after 90s")
+
+        tasks = [_analyze_with_timeout(ticker) for ticker in watchlist]
         decisions = await asyncio.gather(*tasks, return_exceptions=True)
 
         valid = []

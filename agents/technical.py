@@ -170,6 +170,184 @@ def _detect_bottom_pattern(
     return {"pattern": "none", "level": None, "neckline": None}
 
 
+# ── Swing detection helpers ───────────────────────────────────────────────────
+
+def _find_swing_lows(series, margin=2):
+    lows = []
+    for i in range(margin, len(series) - margin):
+        if all(series[i] < series[i-j] and series[i] < series[i+j] for j in range(1, margin+1)):
+            lows.append(i)
+    return lows
+
+
+def _find_swing_highs(series, margin=2):
+    highs = []
+    for i in range(margin, len(series) - margin):
+        if all(series[i] > series[i-j] and series[i] > series[i+j] for j in range(1, margin+1)):
+            highs.append(i)
+    return highs
+
+
+# ── RSI Divergence ────────────────────────────────────────────────────────────
+
+def _detect_rsi_divergence(close: pd.Series, period: int = 14) -> str:
+    """
+    Detect bullish or bearish RSI divergence over the last 20 bars.
+    Bullish divergence: price makes lower low, RSI makes higher low.
+    Bearish divergence: price makes higher high, RSI makes lower high.
+    """
+    delta = close.diff()
+    gain = delta.clip(lower=0).rolling(period).mean()
+    loss = (-delta.clip(upper=0)).rolling(period).mean()
+    rs = gain / loss.replace(0, np.nan)
+    rsi_series = 100 - (100 / (1 + rs))
+
+    # Work with last 20 bars
+    recent_close = close.iloc[-20:].values
+    recent_rsi = rsi_series.iloc[-20:].values
+
+    if len(recent_close) < 20 or np.any(np.isnan(recent_rsi)):
+        return "none"
+
+    # Check for bullish divergence (swing lows)
+    price_lows = _find_swing_lows(recent_close, margin=2)
+    rsi_lows = _find_swing_lows(recent_rsi, margin=2)
+    if len(price_lows) >= 2 and len(rsi_lows) >= 2:
+        # Compare last two swing lows
+        pl1, pl2 = price_lows[-2], price_lows[-1]
+        rl1, rl2 = rsi_lows[-2], rsi_lows[-1]
+        if recent_close[pl2] < recent_close[pl1] and recent_rsi[rl2] > recent_rsi[rl1]:
+            return "bullish_divergence"
+
+    # Check for bearish divergence (swing highs)
+    price_highs = _find_swing_highs(recent_close, margin=2)
+    rsi_highs = _find_swing_highs(recent_rsi, margin=2)
+    if len(price_highs) >= 2 and len(rsi_highs) >= 2:
+        ph1, ph2 = price_highs[-2], price_highs[-1]
+        rh1, rh2 = rsi_highs[-2], rsi_highs[-1]
+        if recent_close[ph2] > recent_close[ph1] and recent_rsi[rh2] < recent_rsi[rh1]:
+            return "bearish_divergence"
+
+    return "none"
+
+
+# ── MACD Divergence ───────────────────────────────────────────────────────────
+
+def _detect_macd_divergence(close: pd.Series) -> str:
+    """
+    Detect bullish or bearish MACD histogram divergence over the last 20 bars.
+    Same logic as RSI divergence but using MACD histogram series.
+    """
+    ema_fast = close.ewm(span=12, adjust=False).mean()
+    ema_slow = close.ewm(span=26, adjust=False).mean()
+    macd_line = ema_fast - ema_slow
+    signal_line = macd_line.ewm(span=9, adjust=False).mean()
+    histogram = macd_line - signal_line
+
+    recent_close = close.iloc[-20:].values
+    recent_hist = histogram.iloc[-20:].values
+
+    if len(recent_close) < 20 or np.any(np.isnan(recent_hist)):
+        return "none"
+
+    # Check for bullish divergence (swing lows)
+    price_lows = _find_swing_lows(recent_close, margin=2)
+    hist_lows = _find_swing_lows(recent_hist, margin=2)
+    if len(price_lows) >= 2 and len(hist_lows) >= 2:
+        pl1, pl2 = price_lows[-2], price_lows[-1]
+        hl1, hl2 = hist_lows[-2], hist_lows[-1]
+        if recent_close[pl2] < recent_close[pl1] and recent_hist[hl2] > recent_hist[hl1]:
+            return "bullish_divergence"
+
+    # Check for bearish divergence (swing highs)
+    price_highs = _find_swing_highs(recent_close, margin=2)
+    hist_highs = _find_swing_highs(recent_hist, margin=2)
+    if len(price_highs) >= 2 and len(hist_highs) >= 2:
+        ph1, ph2 = price_highs[-2], price_highs[-1]
+        hh1, hh2 = hist_highs[-2], hist_highs[-1]
+        if recent_close[ph2] > recent_close[ph1] and recent_hist[hh2] < recent_hist[hh1]:
+            return "bearish_divergence"
+
+    return "none"
+
+
+# ── Head & Shoulders ──────────────────────────────────────────────────────────
+
+def _detect_head_shoulders(df: pd.DataFrame, lookback: int = 40) -> str:
+    """
+    Detect head & shoulders or inverse head & shoulders patterns.
+    H&S: 3 peaks, middle is highest, shoulders within 3% tolerance.
+    Inverse: 3 troughs, middle is lowest, shoulders within 3% tolerance.
+    """
+    recent = df.tail(lookback)
+    highs = recent["high"].values
+    lows = recent["low"].values
+    tolerance = 0.03
+
+    # Check for head & shoulders (3 peaks, middle highest)
+    peaks = _find_swing_highs(highs, margin=2)
+    if len(peaks) >= 3:
+        # Take last 3 peaks
+        p1, p2, p3 = peaks[-3], peaks[-2], peaks[-1]
+        left_shoulder = highs[p1]
+        head = highs[p2]
+        right_shoulder = highs[p3]
+        if head > left_shoulder and head > right_shoulder:
+            # Check shoulders within tolerance of each other
+            shoulder_avg = (left_shoulder + right_shoulder) / 2
+            if abs(left_shoulder - right_shoulder) / shoulder_avg <= tolerance:
+                return "head_and_shoulders"
+
+    # Check for inverse head & shoulders (3 troughs, middle lowest)
+    troughs = _find_swing_lows(lows, margin=2)
+    if len(troughs) >= 3:
+        t1, t2, t3 = troughs[-3], troughs[-2], troughs[-1]
+        left_shoulder = lows[t1]
+        head = lows[t2]
+        right_shoulder = lows[t3]
+        if head < left_shoulder and head < right_shoulder:
+            shoulder_avg = (left_shoulder + right_shoulder) / 2
+            if abs(left_shoulder - right_shoulder) / shoulder_avg <= tolerance:
+                return "inverse_head_and_shoulders"
+
+    return "none"
+
+
+# ── Volatility Regime ─────────────────────────────────────────────────────────
+
+def _volatility_regime(df: pd.DataFrame) -> str:
+    """
+    Classify current volatility regime by comparing 14-day ATR% to 60-day avg ATR%.
+    Returns: 'low_vol', 'normal', 'high_vol', or 'extreme'.
+    """
+    high = df["high"]
+    low = df["low"]
+    close = df["close"]
+    tr = pd.concat([
+        high - low,
+        (high - close.shift()).abs(),
+        (low - close.shift()).abs(),
+    ], axis=1).max(axis=1)
+
+    # ATR% = ATR / close * 100
+    atr_pct = (tr / close) * 100
+    atr_14 = float(atr_pct.rolling(14).mean().iloc[-1])
+    atr_60 = float(atr_pct.rolling(60).mean().iloc[-1])
+
+    if np.isnan(atr_14) or np.isnan(atr_60) or atr_60 == 0:
+        return "normal"
+
+    ratio = atr_14 / atr_60
+    if ratio < 0.7:
+        return "low_vol"
+    elif ratio <= 1.3:
+        return "normal"
+    elif ratio <= 2.0:
+        return "high_vol"
+    else:
+        return "extreme"
+
+
 # ── Agent ──────────────────────────────────────────────────────────────────────
 
 class TechnicalAgent:
@@ -188,6 +366,10 @@ class TechnicalAgent:
         atr                           = _atr(ohlcv)
         bottom                        = _detect_bottom_pattern(ohlcv)
         levels                        = _support_resistance_levels(ohlcv)
+        rsi_div                       = _detect_rsi_divergence(close)
+        macd_div                      = _detect_macd_divergence(close)
+        hs_pattern                    = _detect_head_shoulders(ohlcv)
+        vol_regime                    = _volatility_regime(ohlcv)
 
         bull_score  = 0
         bear_score  = 0
@@ -316,6 +498,30 @@ class TechnicalAgent:
                 bull_score += 1  # pending — minimal weight
                 confluences.append(f"Double bottom PENDING at ${level} | awaiting neckline ${neckline}")
 
+        # ── RSI Divergence ───────────────────────────────────────────────────
+        if rsi_div == "bullish_divergence":
+            bull_score += 2
+            confluences.append("RSI bullish divergence (price lower low, RSI higher low)")
+        elif rsi_div == "bearish_divergence":
+            bear_score += 2
+            confluences.append("RSI bearish divergence (price higher high, RSI lower high)")
+
+        # ── MACD Divergence ──────────────────────────────────────────────────
+        if macd_div == "bullish_divergence":
+            bull_score += 1
+            confluences.append("MACD bullish divergence")
+        elif macd_div == "bearish_divergence":
+            bear_score += 1
+            confluences.append("MACD bearish divergence")
+
+        # ── Head & Shoulders ─────────────────────────────────────────────────
+        if hs_pattern == "head_and_shoulders":
+            bear_score += 3
+            confluences.append("Head & Shoulders pattern detected — bearish reversal")
+        elif hs_pattern == "inverse_head_and_shoulders":
+            bull_score += 3
+            confluences.append("Inverse Head & Shoulders pattern detected — bullish reversal")
+
         # ── Direction & confidence ────────────────────────────────────────────
         total = bull_score + bear_score
         if total == 0:
@@ -328,6 +534,14 @@ class TechnicalAgent:
             confidence = round(min(bear_score / (total + 2), 0.95), 2)
         else:
             direction, confidence = "neutral", 0.5
+
+        # ── Volatility regime confidence adjustment ──────────────────────────
+        if vol_regime == "high_vol":
+            confidence = round(confidence * 0.9, 2)
+            confluences.append("High volatility regime — confidence reduced 10%")
+        elif vol_regime == "extreme":
+            confidence = round(confidence * 0.8, 2)
+            confluences.append("Extreme volatility regime — confidence reduced 20%")
 
         atr_pct = round((atr / current) * 100, 2) if current > 0 else 0.0
 
@@ -355,6 +569,10 @@ class TechnicalAgent:
                 and bottom["neckline"] is not None
                 and current > bottom["neckline"]
             ),
+            "rsi_divergence":       rsi_div,
+            "macd_divergence":      macd_div,
+            "hs_pattern":           hs_pattern,
+            "vol_regime":           vol_regime,
             "ema200_trend":         "bull" if current > ema200 else "bear",
             "weekly_support":       levels["weekly_support"],
             "weekly_resistance":    levels["weekly_resistance"],
