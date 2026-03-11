@@ -203,7 +203,7 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False, pre_market
     for decision, result in analyzed:
         is_winner = (decision.ticker in winner_tickers and result.success)
 
-        if is_winner and not dry_run:
+        if is_winner and not dry_run and not pre_market:
             result = execution_agent.place_winner(result)
             # Note: size_multiplier already applied in the dry-run analysis pass above
 
@@ -261,7 +261,10 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False, pre_market
 async def hard_stop_monitor(dry_run: bool = False):
     """
     Lightweight 60-second price check — no LLM, no risk agent.
-    Only triggers on extreme losses that breach the hard stop threshold.
+    Triggers on:
+      1. Extreme losses breaching the hard stop threshold.
+      2. Fast trail reversals: profitable positions that have given back
+         too much of their peak gain (uses peak tracked by sl_tp_monitor).
     The full 15-min SL/TP cycle handles nuanced momentum-aware decisions.
     """
     if not dry_run and not await asyncio.to_thread(market_is_open):
@@ -272,9 +275,13 @@ async def hard_stop_monitor(dry_run: bool = False):
     if not positions:
         return
 
+    from agents.risk_manager import RiskManagementAgent, BREAKEVEN_THRESHOLD
+
     for pos in positions:
         try:
             pnl_pct = float(pos.unrealized_plpc)
+
+            # 1. Hard stop: extreme loss
             if pnl_pct <= _HARD_STOP_PCT:
                 logger.warning(
                     f"[HardStop] {pos.symbol}: P&L={pnl_pct:+.1%} hit hard stop "
@@ -291,6 +298,30 @@ async def hard_stop_monitor(dry_run: bool = False):
                     while i < len(ticker) and ticker[i].isalpha():
                         i += 1
                     _ticker_cooldown[ticker[:i]] = today_str
+
+            # 2. Fast trail: was profitable, reversing sharply
+            # Mirrors the gain-scaled trail floors in risk_manager._momentum_thresholds.
+            # Peak is populated by the 15-min sl_tp_monitor (class-level state).
+            elif pnl_pct > 0:
+                peak = RiskManagementAgent._peak_pnl.get(pos.symbol)
+                if peak is not None and peak > BREAKEVEN_THRESHOLD:
+                    # Match the gain-scaled trail floor from _momentum_thresholds
+                    if peak >= 0.25:
+                        trail_floor = peak * 0.65
+                    elif peak >= 0.15:
+                        trail_floor = peak * 0.55
+                    else:
+                        trail_floor = peak * 0.40  # baseline strong_up floor
+                    if pnl_pct <= trail_floor:
+                        logger.warning(
+                            f"[HardStop] {pos.symbol}: Fast trail breach — "
+                            f"peak={peak:+.1%} floor={trail_floor:+.1%} now={pnl_pct:+.1%} "
+                            f"— locking in gains"
+                        )
+                        if not dry_run:
+                            alpaca.close_position(pos.symbol)
+                            _tracker.record_close(pos.symbol, pnl_pct, "trail_stop")
+
         except Exception as e:
             logger.error(f"[HardStop] Error checking {pos.symbol}: {e}")
 

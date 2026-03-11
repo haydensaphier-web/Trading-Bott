@@ -6,6 +6,9 @@ import re
 
 def repair_json(raw: str) -> dict:
     """Try to parse JSON, repairing common truncation issues if needed."""
+    if not raw or not raw.strip():
+        raise json.JSONDecodeError("Empty response from API", "", 0)
+
     # First try normal parse
     try:
         return json.loads(raw)

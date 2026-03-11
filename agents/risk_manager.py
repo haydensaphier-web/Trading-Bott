@@ -356,13 +356,28 @@ class RiskManagementAgent:
             if trail_stop is not None and peak > 0.10:
                 trail_stop = max(trail_stop, 0.01)
 
-        # ── DTE urgency: tighten everything near expiry ──────────────────
-        if dte is not None and dte <= 2:
-            # With 0-2 DTE, theta is eating the position alive
-            # Lower target to grab any gain, tighten trail hard
-            target = min(target, 0.15)
+            # ── Lock in more gains as they grow (don't give back big wins) ──
+            # When peak gains are large, tighten the floor regardless of momentum.
+            # A +20% position should not be allowed to fade back to +8%.
             if trail_stop is not None:
-                trail_stop = max(trail_stop, peak * 0.70)
+                if peak >= 0.25:
+                    trail_stop = max(trail_stop, peak * 0.65)
+                elif peak >= 0.15:
+                    trail_stop = max(trail_stop, peak * 0.55)
+
+        # ── DTE urgency: tighten everything near expiry ──────────────────
+        if dte is not None:
+            if dte <= 2:
+                # With 0-2 DTE, theta is eating the position alive
+                # Lower target to grab any gain, tighten trail hard
+                target = min(target, 0.15)
+                if trail_stop is not None:
+                    trail_stop = max(trail_stop, peak * 0.70)
+            elif dte <= 10:
+                # Short-DTE: high gamma means fast reversals are common.
+                # Enforce a 55% floor to protect majority of peak gains.
+                if trail_stop is not None:
+                    trail_stop = max(trail_stop, peak * 0.55)
 
         return stop, target, trail_stop
 
