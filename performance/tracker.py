@@ -49,7 +49,14 @@ DEFAULT_WEIGHTS: dict[str, float] = {
 
 BASE_LR       = 0.12    # base learning rate, decays with experience
 MIN_WEIGHT    = 0.05    # floor  — agent is never fully ignored
-MAX_WEIGHT    = 0.60    # ceiling — no single agent dominates
+MAX_WEIGHT    = 0.45    # ceiling — no single agent dominates
+# Per-agent caps: options agent gets a lower ceiling (binary signal, less reliable)
+AGENT_MAX_WEIGHT = {
+    "technical":    0.45,
+    "options":      0.25,  # options signal is binary (buy_call/buy_put/skip), cap it
+    "sentiment":    0.35,
+    "llm_analysis": 0.45,
+}
 
 MAX_TRADES_HISTORY  = 500
 MAX_WEIGHT_HISTORY  = 500
@@ -58,11 +65,12 @@ MAX_WEIGHT_HISTORY  = 500
 DEFAULT_RISK_PARAMS: dict = {
     "breakeven_threshold": 0.05,     # don't stop winners below this gain %
     "breakeven_min_checks": 3,       # must have been checked N times before breakeven stop
-    "stop_loss_pct": -0.40,
-    "take_profit_pct": 0.75,
-    "trail_trigger_ratio": 0.52,
-    "eod_tp_scale": {15: 0.30, 14: 0.45},
-    "dte_stop_tighten": {1: -0.20, 2: -0.25, 3: -0.30, 5: -0.35},
+    "stop_loss_pct": -0.25,          # tightened from -0.40 — avg win is ~3%, can't risk 40%
+    "take_profit_pct": 0.50,
+    "trail_trigger_ratio": 0.35,
+    "hold_threshold": 55,            # overnight hold score threshold (0-100)
+    "eod_tp_scale": {15: 0.20, 14: 0.35},
+    "dte_stop_tighten": {1: -0.12, 2: -0.15, 3: -0.20, 5: -0.25},
     "last_updated": None,
     "learning_notes": [],
 }
@@ -118,6 +126,28 @@ class PerformanceTracker:
         self._save_json(TRADES_FILE, self._trades)
         logger.info(
             f"[Tracker] Opened: {option_symbol} | {action} | {contracts} contracts"
+        )
+
+    def mark_overnight_hold(
+        self, option_symbol: str, hold_score: int, pnl_at_decision: float
+    ):
+        """
+        Mark an open trade as held overnight at 3:30 PM.
+        Stores the hold score and P&L at decision time so the nightly
+        calibration can evaluate whether the hold was profitable.
+        """
+        trade = self._find_open_trade(option_symbol)
+        if trade is None:
+            logger.warning(f"[Tracker] mark_overnight_hold: no open trade for {option_symbol}")
+            return
+        trade["held_overnight"]     = True
+        trade["hold_score"]         = hold_score
+        trade["pnl_at_hold_pct"]    = round(pnl_at_decision, 4)
+        trade["hold_date"]          = date.today().isoformat()
+        self._save_json(TRADES_FILE, self._trades)
+        logger.info(
+            f"[Tracker] Marked overnight hold: {option_symbol} | "
+            f"hold_score={hold_score} | P&L at decision={pnl_at_decision:+.1%}"
         )
 
     def record_close(self, option_symbol: str, pnl_pct: float, close_reason: str):
@@ -413,6 +443,17 @@ class PerformanceTracker:
                 new_sl = max(new_sl, -0.50)
                 new_be = min(new_be + 0.03, 0.20)
 
+        # ── 6. Calibrate overnight hold threshold ────────────────────────────
+        new_hold_threshold = self._calibrate_hold_threshold(all_closed)
+        if new_hold_threshold != self._risk_params.get("hold_threshold", 55):
+            notes.append(
+                f"Hold threshold adjusted → {new_hold_threshold} "
+                f"(was {self._risk_params.get('hold_threshold', 55)})"
+            )
+
+        # ── 7. Generate quantstats performance report ─────────────────────────
+        self._generate_quantstats_report(all_closed)
+
         # ── Save updated params ──────────────────────────────────────────────
         self._risk_params.update({
             "breakeven_threshold": round(new_be, 4),
@@ -420,6 +461,7 @@ class PerformanceTracker:
             "stop_loss_pct": round(new_sl, 4),
             "take_profit_pct": round(new_tp, 4),
             "trail_trigger_ratio": round(new_trail, 4),
+            "hold_threshold": new_hold_threshold,
             "last_updated": date.today().isoformat(),
             "learning_notes": notes,
             "stats_snapshot": {
@@ -442,6 +484,95 @@ class PerformanceTracker:
             logger.info(f"[Tracker] Learning: {note}")
 
         return self._risk_params
+
+    def _calibrate_hold_threshold(self, all_closed: list) -> int:
+        """
+        Nightly calibration: find the Hold Score threshold where overnight holds
+        become net-positive by comparing P&L at hold decision vs. final close P&L.
+
+        Requires ≥10 completed overnight holds to calibrate; otherwise returns
+        the current threshold unchanged.
+        """
+        current_threshold = self._risk_params.get("hold_threshold", 55)
+        overnight = [
+            t for t in all_closed
+            if t.get("held_overnight") and t.get("pnl_at_hold_pct") is not None
+        ]
+
+        if len(overnight) < 10:
+            return current_threshold
+
+        # For each trade: overnight_gain = final_pnl - pnl_at_decision
+        # A positive overnight_gain means holding was better than closing at 3:30
+
+        buckets: dict[int, list[float]] = {}
+        for t in overnight:
+            score  = t.get("hold_score", 50)
+            gain   = (t["pnl_pct"] or 0.0) - t["pnl_at_hold_pct"]
+            bucket = (score // 10) * 10   # group into 0,10,20,...,90,100
+            buckets.setdefault(bucket, []).append(gain)
+
+        # Find lowest score bucket where average overnight gain turns positive
+        optimal = current_threshold
+        for bucket in sorted(buckets.keys()):
+            avg_gain = _avg(buckets[bucket])
+            if avg_gain > 0:
+                optimal = bucket
+                break
+
+        # Clamp to reasonable range [40, 75]
+        optimal = max(40, min(75, optimal))
+
+        if optimal != current_threshold:
+            logger.info(
+                f"[Tracker] Hold threshold calibrated: {current_threshold} → {optimal} "
+                f"(from {len(overnight)} overnight holds)"
+            )
+        return optimal
+
+    def _generate_quantstats_report(self, all_closed: list):
+        """
+        Generate a quantstats HTML tearsheet from closed trade history.
+        Requires: pip install quantstats
+        Output: performance/report.html
+        """
+        if len(all_closed) < 5:
+            return
+
+        try:
+            import quantstats as qs
+            import pandas as pd
+
+            # Build daily returns: aggregate P&L by close_date
+            daily: dict[str, list] = {}
+            for t in all_closed:
+                d = t.get("close_date")
+                if d and t["pnl_pct"] is not None:
+                    daily.setdefault(d, []).append(t["pnl_pct"])
+
+            if len(daily) < 3:
+                return
+
+            # Average P&L per day (treat each day as one "portfolio return")
+            dates = sorted(daily.keys())
+            returns_data = {d: sum(v) / len(v) for d, v in daily.items()}
+            returns = pd.Series(returns_data)
+            returns.index = pd.to_datetime(returns.index)
+            returns = returns.sort_index()
+
+            report_path = os.path.join(_BASE_DIR, "report.html")
+            qs.reports.html(
+                returns,
+                output=report_path,
+                title="Trading Bot Performance",
+                download_filename=report_path,
+            )
+            logger.info(f"[Tracker] Quantstats report written → {report_path}")
+
+        except ImportError:
+            logger.debug("[Tracker] quantstats not installed — skipping report generation")
+        except Exception as e:
+            logger.warning(f"[Tracker] Quantstats report failed: {e}")
 
     # ── Weight adjustment ──────────────────────────────────────────────────────
 
@@ -506,7 +637,10 @@ class PerformanceTracker:
             weights["sentiment"] *= 1.10
 
         weights = _normalize(weights)
-        weights = {k: max(MIN_WEIGHT, min(MAX_WEIGHT, v)) for k, v in weights.items()}
+        weights = {
+            k: max(MIN_WEIGHT, min(AGENT_MAX_WEIGHT.get(k, MAX_WEIGHT), v))
+            for k, v in weights.items()
+        }
         weights = _normalize(weights)
         weights = {k: round(v, 4) for k, v in weights.items()}
 

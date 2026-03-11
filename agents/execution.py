@@ -39,7 +39,9 @@ MIN_PREMIUM           = 0.20   # Skip contracts priced below $0.20/share ($20/co
 MAX_CONTRACTS         = 10     # Hard cap regardless of portfolio size
 MIN_DTE               = 5
 MAX_DTE               = 30
-MAX_BID_ASK_SPREAD_PCT = 0.20  # Reject options where (ask-bid)/mid > 20% — illiquid
+MAX_BID_ASK_SPREAD_PCT = 0.10  # Hard limit: reject if (ask-bid)/mid > 10% — reduces round-trip friction
+MIN_OPEN_INTEREST     = 200    # Minimum open interest for liquidity
+MIN_DAILY_VOLUME      = 50     # Minimum daily volume (contracts traded today)
 
 
 class ExecutionResult(BaseModel):
@@ -165,7 +167,9 @@ class ExecutionAgent:
 
     # ── Public entry point ────────────────────────────────────────────────────
 
-    def execute(self, decision: TradeDecision, dry_run: bool = False) -> ExecutionResult:
+    def execute(
+        self, decision: TradeDecision, dry_run: bool = False, size_multiplier: float = 1.0
+    ) -> ExecutionResult:
         """
         Main execution pipeline:
           validate → select contract → liquidity filter → size → place order → return result
@@ -210,21 +214,25 @@ class ExecutionAgent:
         if contract is None:
             reason = (
                 f"No suitable liquid {direction} contract found in "
-                f"{MIN_DTE}-{MAX_DTE} DTE window with spread ≤{MAX_BID_ASK_SPREAD_PCT:.0%}"
+                f"{MIN_DTE}-{MAX_DTE} DTE window with spread ≤{MAX_BID_ASK_SPREAD_PCT:.0%}, "
+                f"OI≥{MIN_OPEN_INTEREST}, vol≥{MIN_DAILY_VOLUME}"
             )
             logger.warning(f"[ExecutionAgent] {ticker}: REJECTED — {reason}")
             return ExecutionResult(ticker=ticker, action="rejected", success=False,
                                    rejection_reason=reason)
 
-        # 3. Position sizing
+        # 3. Position sizing (with optional regime-based size multiplier)
         portfolio_value = self._alpaca.get_portfolio_value()
-        contracts = self._size_contracts(contract["midpoint"], portfolio_value)
+        contracts = self._size_contracts(contract["midpoint"], portfolio_value, size_multiplier)
 
         if contracts == 0:
+            effective_pct = config.MAX_POSITION_PCT * size_multiplier
             reason = (
                 f"Premium ${contract['midpoint']:.2f} too high to fit within "
-                f"{config.MAX_POSITION_PCT:.0%} portfolio limit "
-                f"(${portfolio_value * config.MAX_POSITION_PCT:.0f} max)"
+                f"{effective_pct:.0%} portfolio limit "
+                f"(${portfolio_value * effective_pct:.0f} max"
+                + (f", regime size_mult={size_multiplier:.1f}" if size_multiplier < 1.0 else "")
+                + ")"
             )
             logger.warning(f"[ExecutionAgent] {ticker}: REJECTED — {reason}")
             return ExecutionResult(ticker=ticker, action="rejected", success=False,
@@ -329,9 +337,12 @@ class ExecutionAgent:
         if pool.empty:
             return None
 
-        # Filter by open interest / volume for liquidity
+        # Filter by open interest / volume — reject thin/illiquid contracts
+        # Require either sufficient OI or active daily volume (OR logic: either one is acceptable)
         if "open_interest" in pool.columns:
-            pool = pool[(pool["open_interest"] >= 100) | (pool.get("volume", 0) >= 10)]
+            oi_ok  = pool["open_interest"] >= MIN_OPEN_INTEREST
+            vol_ok = pool.get("volume", 0) >= MIN_DAILY_VOLUME
+            pool   = pool[oi_ok | vol_ok]
             if pool.empty:
                 return None
 
@@ -418,13 +429,17 @@ class ExecutionAgent:
 
     # ── Position sizing ───────────────────────────────────────────────────────
 
-    def _size_contracts(self, midpoint: float, portfolio_value: float) -> int:
+    def _size_contracts(
+        self, midpoint: float, portfolio_value: float, size_multiplier: float = 1.0
+    ) -> int:
         """
-        Calculate contract count such that total cost ≤ MAX_POSITION_PCT of portfolio.
+        Calculate contract count such that total cost ≤ MAX_POSITION_PCT × size_multiplier.
+        size_multiplier < 1.0 in elevated volatility regime (reduces position size).
         Each contract = midpoint × 100 shares.
         Returns 0 if even 1 contract exceeds the limit.
         """
-        max_spend = portfolio_value * config.MAX_POSITION_PCT
+        effective_pct = config.MAX_POSITION_PCT * max(0.0, min(1.0, size_multiplier))
+        max_spend = portfolio_value * effective_pct
         cost_per_contract = midpoint * 100
         if cost_per_contract == 0:
             return 0

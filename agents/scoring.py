@@ -18,15 +18,12 @@ Returns:
   summary : 1-2 sentence plain-English explanation
 """
 
-import json
 from typing import Optional
-import anthropic
 from pydantic import BaseModel
 from agents.technical import TechnicalSignal
 from agents.options_signals import OptionsSignal
 from agents.sentiment import SentimentSignal
 from agents.llm_analysis import LLMSignal
-from config import config
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -155,7 +152,6 @@ class ScoreResult(BaseModel):
 
 class ScoringAgent:
     def __init__(self, weights: Optional[dict] = None):
-        self._claude  = anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY)
         self._weights = weights or _DEFAULT_WEIGHTS.copy()
 
     def score(
@@ -183,171 +179,197 @@ class ScoringAgent:
         vol_regime: str = "normal",
         perf_context: dict | None = None,
     ) -> ScoreResult:
-        """Compute weighted bull/bear score with volatility regime and performance context."""
-        tech_close  = tech.indicators.get("close", current_price)
-        tech_ema50  = tech.indicators.get("ema50", current_price)
-        vwap        = tech.indicators.get("vwap", current_price)
-        confluences = tech.indicators.get("confluences", [])
-        max_pain    = opts.max_pain or current_price
+        """
+        Compute bull/bear score deterministically from weighted agent signals.
+        Uses LLM only for the summary explanation, not the score itself.
+        This avoids LLM rounding bias (scores always landing on even numbers).
+        """
+        vol_regime = tech.indicators.get("vol_regime", vol_regime)
+        loss_streak = perf_context.get("loss_streak", 0) if perf_context else 0
 
-        rsi_divergence  = tech.indicators.get("rsi_divergence", "none")
-        macd_divergence = tech.indicators.get("macd_divergence", "none")
-        vol_regime      = tech.indicators.get("vol_regime", vol_regime)
-
-        # Build performance sections for prompts
-        perf_section = ""
-        perf_user_section = ""
-        loss_streak = 0
-        if perf_context:
-            perf_section = _build_perf_section(perf_context)
-            loss_streak = perf_context.get("loss_streak", 0)
-            if loss_streak >= 3:
-                perf_user_section = (
-                    f"\n⚠ LOSS STREAK: {loss_streak} consecutive losses. "
-                    f"Be extra selective — bias toward 0.50.\n"
-                )
-            recent_pf = perf_context.get("profit_factor", 0)
-            if recent_pf and recent_pf < 0.8:
-                perf_user_section += (
-                    f"  Profit factor {recent_pf:.2f} is weak — require strong confluence.\n"
-                )
-
-        if max_pain > current_price * 1.01:
-            max_pain_direction = f"below price — gravitates up (max pain ${max_pain:.2f})"
-        elif max_pain < current_price * 0.99:
-            max_pain_direction = f"above price — gravitates down (max pain ${max_pain:.2f})"
-        else:
-            max_pain_direction = f"at-the-money (max pain ${max_pain:.2f})"
-
-        user_prompt = SCORING_USER_TEMPLATE.format(
-            ticker=ticker,
-            current_price=current_price,
-            tech_direction=tech.direction,
-            tech_confidence=tech.confidence,
-            ema200=tech.indicators.get("ema200", current_price),
-            ema200_trend=tech.indicators.get("ema200_trend", "unknown"),
-            rsi=tech.indicators.get("rsi", 50),
-            macd=tech.indicators.get("macd_histogram", 0),
-            price_vs_ema50="above" if tech_close > tech_ema50 else "below",
-            price_vs_vwap="above" if tech.indicators.get("above_vwap", False) else "below",
-            rv=tech.indicators.get("rv", 1.0),
-            bottom_pattern=tech.indicators.get("bottom_pattern", "none"),
-            pattern_confirmed="YES" if tech.indicators.get("pattern_confirmed") else "NO — awaiting neckline break",
-            confluence_count=len(confluences),
-            confluences=", ".join(confluences) if confluences else "none",
-            rsi_divergence=rsi_divergence,
-            macd_divergence=macd_divergence,
-            vol_regime=vol_regime,
-            options_strategy=opts.strategy,
-            iv_rank=opts.iv_rank,
-            pc_ratio=opts.put_call_ratio or "N/A",
-            max_pain_direction=max_pain_direction,
-            sentiment_score=sent.score,
-            headline_count=sent.headline_count,
-            sentiment_summary=sent.summary,
-            llm_bias=llm.bias,
-            llm_confidence=llm.confidence,
-            llm_pattern=llm.pattern,
-            llm_analysis=llm.analysis[:300],
-            options_suitable=getattr(llm, "options_suitable", True),
-            perf_user_section=perf_user_section,
+        # ── Deterministic score from weighted agent signals ────────────────
+        score, component_scores = self._compute_deterministic_score(
+            tech, opts, sent, llm, vol_regime, loss_streak,
         )
 
-        system_prompt = SCORING_SYSTEM_TEMPLATE.format(
-            w_tech=self._weights.get("technical",    0.30),
-            w_opts=self._weights.get("options",      0.20),
-            w_sent=self._weights.get("sentiment",    0.20),
-            w_llm =self._weights.get("llm_analysis", 0.30),
-            perf_section=perf_section,
+        # ── Deterministic summary (no LLM call — score is already computed) ──
+        summary = self._build_summary(ticker, current_price, tech, opts, sent, llm, score)
+
+        result = ScoreResult(
+            score=score,
+            weight_technical=self._weights.get("technical", 0.30),
+            weight_options=self._weights.get("options", 0.20),
+            weight_sentiment=self._weights.get("sentiment", 0.20),
+            weight_llm=self._weights.get("llm_analysis", 0.30),
+            summary=summary,
         )
 
-        try:
-            message = self._claude.messages.create(
-                model=config.CLAUDE_FAST_MODEL,
-                max_tokens=220,
-                system=system_prompt,
-                messages=[{"role": "user", "content": user_prompt}],
-            )
-            raw = message.content[0].text.strip()
-            from utils.json_repair import repair_json
-            data = repair_json(raw)
-            weights = data.get("weights", {})
-            result = ScoreResult(
-                score=round(float(data["score"]), 2),
-                weight_technical=weights.get("technical", 0.30),
-                weight_options=weights.get("options", 0.20),
-                weight_sentiment=weights.get("sentiment", 0.20),
-                weight_llm=weights.get("llm_analysis", 0.30),
-                summary=data.get("summary", ""),
-            )
+        logger.info(
+            f"[ScoringAgent] {ticker}: score={result.score:.4f} | "
+            f"tech={component_scores['technical']:.3f} sent={component_scores['sentiment']:.3f} "
+            f"llm={component_scores['llm_analysis']:.3f} opts={component_scores['options']:.3f} | "
+            f"{result.summary[:80]}"
+        )
+        return result
 
-            # Post-process: loss streak bias toward neutral
-            if loss_streak >= 3:
-                streak_above_2 = loss_streak - 2
-                bias_pct = min(0.05 * streak_above_2, 0.15)
-                result.score = round(result.score + (0.50 - result.score) * bias_pct, 2)
-
-            logger.info(
-                f"[ScoringAgent] {ticker}: score={result.score:.2f} | "
-                f"{result.summary[:80]}"
-            )
-            return result
-
-        except Exception as e:
-            logger.error(f"[ScoringAgent] {ticker}: scoring failed — {e}")
-            # Fallback: deterministic score from available signals
-            return self._fallback_score(ticker, tech, opts, sent, llm, vol_regime, loss_streak)
-
-    def _fallback_score(
+    def _compute_deterministic_score(
         self,
-        ticker: str,
         tech: TechnicalSignal,
         opts: OptionsSignal,
         sent: SentimentSignal,
         llm: LLMSignal,
-        vol_regime: str = "normal",
-        loss_streak: int = 0,
-    ) -> ScoreResult:
-        """Deterministic fallback if LLM call fails."""
-        tech_s = 0.5 + (tech.confidence * 0.5 if tech.direction == "bull" else
-                        -tech.confidence * 0.5 if tech.direction == "bear" else 0)
-        sent_s = (sent.score + 1) / 2  # -1..1 → 0..1
-        llm_s  = 0.5 + (llm.confidence * 0.5 if llm.bias == "bull" else
-                        -llm.confidence * 0.5 if llm.bias == "bear" else 0)
+        vol_regime: str,
+        loss_streak: int,
+    ) -> tuple[float, dict]:
+        """
+        Deterministic bull/bear score from weighted agent signals.
+        Returns (score, component_scores_dict).
+
+        Each agent maps to 0.0-1.0 where 0.0=max bear, 0.5=neutral, 1.0=max bull.
+        """
+        w = self._weights
+
+        # ── Technical component (confidence-weighted) ──────────────────────
+        tech_s = 0.5
+        if tech.direction == "bull":
+            tech_s = 0.5 + tech.confidence * 0.5
+        elif tech.direction == "bear":
+            tech_s = 0.5 - tech.confidence * 0.5
+
+        # RSI extremes push score further
+        rsi = tech.indicators.get("rsi", 50)
+        if rsi < 25:
+            tech_s = min(tech_s + 0.08, 1.0)   # oversold → bullish bias
+        elif rsi > 75:
+            tech_s = max(tech_s - 0.08, 0.0)   # overbought → bearish bias
+
+        # Divergence bonus (strong reversal signal)
+        rsi_div = tech.indicators.get("rsi_divergence", "none")
+        macd_div = tech.indicators.get("macd_divergence", "none")
+        if rsi_div == "bullish" or macd_div == "bullish":
+            tech_s = min(tech_s + 0.06, 1.0)
+        elif rsi_div == "bearish" or macd_div == "bearish":
+            tech_s = max(tech_s - 0.06, 0.0)
+
+        # Confluence count bonus — more confluences = stronger signal
+        confluences = tech.indicators.get("confluences", [])
+        conf_bonus = min(len(confluences) * 0.015, 0.06)
+        if tech.direction == "bull":
+            tech_s = min(tech_s + conf_bonus, 1.0)
+        elif tech.direction == "bear":
+            tech_s = max(tech_s - conf_bonus, 0.0)
+
+        # Relative volume confirmation
+        rv = tech.indicators.get("rv", 1.0)
+        if rv > 1.5:
+            # Volume confirms direction — push further from 0.5
+            tech_s = tech_s + (tech_s - 0.5) * 0.1
+
+        # ── EMA200 structural bias (most important single factor) ──────────
+        ema200 = tech.indicators.get("ema200")
+        close = tech.indicators.get("close")
+        ema200_bias = 0.0
+        if ema200 and close:
+            if close > ema200:
+                ema200_bias = 0.15   # structural uptrend
+            else:
+                ema200_bias = -0.15  # structural downtrend
+
+        # ── Sentiment component ────────────────────────────────────────────
+        sent_s = (sent.score + 1.0) / 2.0  # -1..1 → 0..1
+        # Low headline count → pull toward neutral (less reliable)
+        if sent.headline_count < 3:
+            sent_s = sent_s + (0.5 - sent_s) * 0.5
+
+        # ── LLM analysis component (confidence-weighted) ──────────────────
+        llm_s = 0.5
+        if llm.bias == "bull":
+            llm_s = 0.5 + llm.confidence * 0.5
+        elif llm.bias == "bear":
+            llm_s = 0.5 - llm.confidence * 0.5
+
+        # LLM says options not suitable → cap conviction
+        if not getattr(llm, "options_suitable", True):
+            llm_s = llm_s * 0.7 + 0.5 * 0.3  # pull 30% toward neutral
+
+        # ── Options component ──────────────────────────────────────────────
         opts_s = 0.5
         if opts.strategy == "buy_call":
             opts_s = 0.70
         elif opts.strategy == "buy_put":
             opts_s = 0.30
+        # High IV rank → pull toward neutral (premium distortion)
+        if opts.iv_rank is not None and opts.iv_rank > 60:
+            opts_s = opts_s + (0.5 - opts_s) * 0.3
 
-        w = self._weights
-        score = round(
-            w.get("technical",    0.30) * tech_s +
-            w.get("llm_analysis", 0.30) * llm_s  +
-            w.get("sentiment",    0.20) * sent_s  +
-            w.get("options",      0.20) * opts_s,
-            2,
+        # ── Weighted combination ───────────────────────────────────────────
+        component_scores = {
+            "technical": tech_s,
+            "sentiment": sent_s,
+            "llm_analysis": llm_s,
+            "options": opts_s,
+        }
+        score = (
+            w.get("technical", 0.30) * tech_s
+            + w.get("sentiment", 0.20) * sent_s
+            + w.get("llm_analysis", 0.30) * llm_s
+            + w.get("options", 0.20) * opts_s
         )
 
-        # RSI extremes bonus/penalty
-        rsi = tech.indicators.get("rsi", 50)
-        if rsi < 25:
-            score += 0.05
-        elif rsi > 75:
-            score -= 0.05
+        # Apply EMA200 structural bias
+        score += ema200_bias
 
-        # Volatility regime: pull score 20% toward neutral
+        # ── Pattern confirmation adjustment ────────────────────────────────
+        pattern = tech.indicators.get("bottom_pattern", "none")
+        confirmed = tech.indicators.get("pattern_confirmed", False)
+        if pattern != "none":
+            if confirmed:
+                # Confirmed pattern = strong bullish signal
+                score = min(score + 0.05, 1.0)
+            else:
+                # Pending pattern = weak, pull toward neutral
+                score = score + (0.5 - score) * 0.05
+
+        # ── Volatility regime dampening ────────────────────────────────────
         if vol_regime in ("high_vol", "extreme"):
             score = score + (0.50 - score) * 0.20
 
-        # Loss streak: same neutral bias as LLM path
+        # ── Loss streak → bias toward neutral (be more selective) ──────────
         if loss_streak >= 3:
             streak_above_2 = loss_streak - 2
             bias_pct = min(0.05 * streak_above_2, 0.15)
             score = score + (0.50 - score) * bias_pct
 
-        score = round(score, 2)
-        return ScoreResult(
-            score=max(0.0, min(1.0, score)),
-            summary=f"Fallback score — technical={tech.direction}, sentiment={sent.score:.2f}, llm={llm.bias}",
-        )
+        score = round(max(0.0, min(1.0, score)), 4)
+        return score, component_scores
+
+    def _build_summary(
+        self,
+        ticker: str,
+        current_price: float,
+        tech: TechnicalSignal,
+        opts: OptionsSignal,
+        sent: SentimentSignal,
+        llm: LLMSignal,
+        score: float,
+    ) -> str:
+        """Build a deterministic score summary — no LLM call needed."""
+        ema200 = tech.indicators.get("ema200", current_price)
+        ema_trend = "above" if current_price > ema200 else "below"
+        pattern = tech.indicators.get("bottom_pattern", "none")
+        confirmed = tech.indicators.get("pattern_confirmed", False)
+        confluences = tech.indicators.get("confluences", [])
+
+        parts = [
+            f"Price ${current_price:.2f} {ema_trend} EMA200 ${ema200:.2f}.",
+            f"Tech={tech.direction}({tech.confidence:.0%})",
+            f"LLM={llm.bias}({llm.confidence:.0%})",
+            f"opts={opts.strategy}",
+            f"sent={sent.score:+.2f}",
+        ]
+        if pattern != "none":
+            parts.append(f"pattern={pattern}({'confirmed' if confirmed else 'pending'})")
+        if confluences:
+            parts.append(f"confluences={len(confluences)}")
+
+        return " | ".join(parts)

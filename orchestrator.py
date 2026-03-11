@@ -99,6 +99,52 @@ No trades on pending patterns alone. Bias toward TRADING when signals align — 
 """
 
 
+def _compute_quant_prescore(tech_signal, options_signal) -> float:
+    """
+    Fast quantitative pre-score using only deterministic agent signals.
+    No LLM calls. Used to decide whether to escalate to LLM agents.
+
+    Returns 0.0–1.0 where:
+      < 0.43 = clear bearish signal → worth analyzing with LLM
+      > 0.57 = clear bullish signal → worth analyzing with LLM
+      0.43–0.57 = neutral zone → skip, LLM won't change outcome
+    """
+    # Technical component (weighted 55%)
+    tech_s = 0.5
+    if tech_signal.direction == "bull":
+        tech_s = 0.5 + tech_signal.confidence * 0.5
+    elif tech_signal.direction == "bear":
+        tech_s = 0.5 - tech_signal.confidence * 0.5
+
+    # RSI extremes
+    rsi = tech_signal.indicators.get("rsi", 50)
+    if rsi < 25:
+        tech_s = min(tech_s + 0.06, 1.0)
+    elif rsi > 75:
+        tech_s = max(tech_s - 0.06, 0.0)
+
+    # EMA200 structural bias
+    ema200 = tech_signal.indicators.get("ema200")
+    close  = tech_signal.indicators.get("close")
+    ema200_bias = 0.0
+    if ema200 and close:
+        if close > ema200:
+            ema200_bias = 0.12
+        elif close < ema200:
+            ema200_bias = -0.12
+        # else: price at EMA200 → no bias
+
+    # Options component (weighted 45%)
+    opts_s = 0.5
+    if options_signal.strategy == "buy_call":
+        opts_s = 0.70
+    elif options_signal.strategy == "buy_put":
+        opts_s = 0.30
+
+    score = 0.55 * tech_s + 0.45 * opts_s + ema200_bias
+    return round(max(0.0, min(1.0, score)), 3)
+
+
 class Orchestrator:
     def __init__(self, weights: dict | None = None):
         self._claude = anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY)
@@ -111,7 +157,16 @@ class Orchestrator:
         self._scoring = ScoringAgent(weights=weights)
 
     async def analyze_ticker(self, ticker: str) -> TradeDecision:
-        """Run all 4 sub-agents concurrently, then call Claude orchestrator."""
+        """
+        Analyze ticker with a tiered LLM cost-gate:
+
+        Tier 1 (free): tech + options — deterministic quant agents
+        Tier 2 (cheap): sentiment risk filter — only keyword scan, no LLM unless red flag
+        Tier 3 (Haiku): LLM price action — only if quant score clears pre-filter
+        Tier 4 (Sonnet): orchestrator decision — only for strong quant candidates
+
+        This reduces LLM cost by ~70% vs. running the full pipeline on every ticker.
+        """
         # Check cache — skip re-analysis if ticker was analyzed within 5 minutes
         if ticker in _cache:
             cached_time, cached_decision = _cache[ticker]
@@ -121,7 +176,7 @@ class Orchestrator:
 
         logger.info(f"[Orchestrator] Analyzing {ticker}...")
 
-        # Fetch data + run free (no-token) agents first
+        # ── Tier 1: Deterministic quant agents (no LLM) ───────────────────────
         ohlcv = await asyncio.to_thread(self._market_data.get_ohlcv, ticker)
         current_price = float(ohlcv["close"].iloc[-1])
         chain = await asyncio.to_thread(self._options_chain.get_chain, ticker)
@@ -131,13 +186,11 @@ class Orchestrator:
             asyncio.to_thread(self._options_signals.run, ticker, chain, current_price, ohlcv),
         )
 
-        # Early exit: if IV rank is extremely high AND the options agent already skipped,
-        # skip LLM calls. But if options agent found a put signal, let it through —
-        # high IV is less of an issue for puts (fear = puts move with the selloff).
+        # Early exit: extremely high IV blocks LLM calls
         iv_extremely_high = (
             options_signal.iv_rank is not None
             and options_signal.iv_rank > config.MAX_IV_RANK
-            and options_signal.strategy != "buy_put"  # let puts through in high IV
+            and options_signal.strategy != "buy_put"
         )
         if iv_extremely_high:
             iv_detail = ""
@@ -159,12 +212,60 @@ class Orchestrator:
                 ),
             )
 
-        # IV is acceptable — run LLM agents, orchestrator, and scoring concurrently
-        sentiment_signal, llm_signal = await asyncio.gather(
-            asyncio.to_thread(self._sentiment.run, ticker),
-            asyncio.to_thread(self._llm_analysis.run, ticker, ohlcv),
-        )
+        # Early exit: EMA200 hard gate — apply before spending any LLM tokens
+        ema200 = tech_signal.indicators.get("ema200")
+        if ema200:
+            both_neutral = (
+                tech_signal.direction == "neutral"
+                and options_signal.strategy in ("skip", None)
+            )
+            if both_neutral:
+                logger.info(
+                    f"[Orchestrator] {ticker}: both tech+options neutral — skipping LLM agents"
+                )
+                return TradeDecision(
+                    action="skip",
+                    ticker=ticker,
+                    reasoning="Tech and options both neutral — no directional edge for LLM to act on",
+                )
 
+        # Quantitative pre-filter: compute preliminary score from quant signals only
+        # Only escalate to LLM if quant signals suggest a possible trade
+        quant_score = _compute_quant_prescore(tech_signal, options_signal)
+        if 0.43 <= quant_score <= 0.57:
+            logger.info(
+                f"[Orchestrator] {ticker}: quant_score={quant_score:.3f} in neutral zone "
+                f"[0.43, 0.57] — skipping LLM agents (no edge)"
+            )
+            return TradeDecision(
+                action="skip",
+                ticker=ticker,
+                reasoning=(
+                    f"Quant pre-filter: score={quant_score:.3f} in neutral zone. "
+                    f"Tech={tech_signal.direction}({tech_signal.confidence:.0%}), "
+                    f"options={options_signal.strategy}"
+                ),
+            )
+
+        # ── Tier 2: Sentiment risk filter (keyword-first, cheap) ──────────────
+        sentiment_signal = await asyncio.to_thread(self._sentiment.run, ticker)
+
+        # Hard block: binary event risk (earnings, FDA, M&A)
+        if sentiment_signal.blocks_trade:
+            logger.info(
+                f"[Orchestrator] {ticker}: BLOCKED by sentiment risk filter — "
+                f"{sentiment_signal.summary}"
+            )
+            return TradeDecision(
+                action="skip",
+                ticker=ticker,
+                reasoning=f"Event risk block: {sentiment_signal.summary}",
+            )
+
+        # ── Tier 3: LLM price action analysis (Haiku) ────────────────────────
+        llm_signal = await asyncio.to_thread(self._llm_analysis.run, ticker, ohlcv)
+
+        # ── Tier 4: Scoring (deterministic) + Sonnet orchestrator ─────────────
         decision, score_result = await asyncio.gather(
             asyncio.to_thread(
                 self._call_orchestrator,
@@ -180,6 +281,53 @@ class Orchestrator:
 
         decision.bull_bear_score = score_result.score
         decision.score_summary   = score_result.summary
+
+        # ── Agent agreement hard gate ─────────────────────────────────────────
+        # If 3+ of 4 agents disagree with the trade direction, block it.
+        # This prevents the orchestrator LLM from overriding strong consensus.
+        if decision.action in ("buy_call", "buy_put"):
+            trade_direction = "bull" if decision.action == "buy_call" else "bear"
+            agents_agree = 0
+            agents_total = 0
+
+            # Technical
+            if tech_signal.direction != "neutral":
+                agents_total += 1
+                if tech_signal.direction == trade_direction:
+                    agents_agree += 1
+
+            # Sentiment
+            if abs(sentiment_signal.score) >= 0.1:
+                agents_total += 1
+                sent_dir = "bull" if sentiment_signal.score > 0 else "bear"
+                if sent_dir == trade_direction:
+                    agents_agree += 1
+
+            # LLM analysis
+            if llm_signal.bias != "neutral":
+                agents_total += 1
+                if llm_signal.bias == trade_direction:
+                    agents_agree += 1
+
+            # Options
+            if options_signal.strategy not in ("skip", "sell_spread", None):
+                agents_total += 1
+                opts_dir = "bull" if options_signal.strategy == "buy_call" else "bear"
+                if opts_dir == trade_direction:
+                    agents_agree += 1
+
+            agents_disagree = agents_total - agents_agree
+            if agents_total >= 3 and agents_disagree >= 3:
+                logger.info(
+                    f"[Orchestrator] {ticker}: BLOCKED — {agents_disagree}/{agents_total} "
+                    f"agents disagree with {decision.action}. Original: {decision.reasoning[:80]}"
+                )
+                decision.action = "skip"
+                decision.reasoning = (
+                    f"Agent agreement gate: {agents_disagree} of {agents_total} agents "
+                    f"disagree with {trade_direction} direction — blocking trade. "
+                    f"Original: {decision.reasoning[:120]}"
+                )
 
         # ── EMA200 trend alignment filter ──────────────────────────────────────
         # Only trade with the primary trend. Counter-trend options trades are a

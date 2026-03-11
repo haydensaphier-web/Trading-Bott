@@ -1,18 +1,18 @@
 {
-  "breakeven_threshold": 0.11,
+  "breakeven_threshold": 0.06,
   "breakeven_min_checks": 3,
-  "stop_loss_pct": -0.3,
-  "take_profit_pct": 0.3,
-  "trail_trigger_ratio": 0.42,
+  "stop_loss_pct": -0.25,
+  "take_profit_pct": 0.50,
+  "trail_trigger_ratio": 0.35,
   "eod_tp_scale": {
-    "15": 0.3,
-    "14": 0.45
+    "15": 0.20,
+    "14": 0.35
   },
   "dte_stop_tighten": {
-    "1": -0.2,
-    "2": -0.25,
-    "3": -0.3,
-    "5": -0.35
+    "1": -0.12,
+    "2": -0.15,
+    "3": -0.20,
+    "5": -0.25
   },
   "last_updated": "2026-03-09",
   "learning_notes": [
