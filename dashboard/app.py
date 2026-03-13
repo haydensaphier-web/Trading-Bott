@@ -717,8 +717,12 @@ def _render_scan(a: dict) -> str:
   {_stat(counts.get('rejected',0), 'REJECTED',  C['red']    if counts.get('rejected') else C['muted'])}
 </div>"""
 
+    # Only render full cards for executed trades; show a compact summary for the rest
+    executed_entries = [e for e in entries if e.get("status") == "executed"]
+    non_executed     = [e for e in entries if e.get("status") != "executed"]
+
     rows = ""
-    for e in entries:
+    for e in executed_entries:
         action  = e.get("action", "skip")
         status  = e.get("status", "skip")
         score   = e.get("bb_score", 0.5)
@@ -732,7 +736,6 @@ def _render_scan(a: dict) -> str:
         dte     = e.get("dte")
         strike  = e.get("strike")
         expiry  = e.get("expiry", "")
-        reason  = e.get("rejection_reason", "")
         sym     = e.get("option_symbol", "")
         signals = e.get("signals", {})
         summary = e.get("score_summary", "")
@@ -742,10 +745,7 @@ def _render_scan(a: dict) -> str:
         elif "put" in action: act_cls, act_txt = "act-put",  "BUY PUT"
         else:                 act_cls, act_txt = "act-skip", action.upper().replace("_"," ")
 
-        if status == "executed":   sc, st = C["green"],  "✓ EXECUTED"
-        elif status == "passed":   sc, st = C["orange"], "● RUNNER-UP"
-        elif status == "rejected": sc, st = C["red"],    "✕ REJECTED"
-        else:                      sc, st = C["muted"],  "— SKIP"
+        sc, st = C["green"], "✓ EXECUTED"
 
         pct  = int(score * 100)
         fill = C["green"] if score >= 0.65 else C["yellow"] if score >= 0.45 else C["red"]
@@ -754,30 +754,19 @@ def _render_scan(a: dict) -> str:
             f"score {cs:.0f}/100"  if cs    else "",
             f"${prem:.2f}/c"       if prem  else "",
             f"Δ{delta:+.3f}"       if delta is not None else "",
-            f"{dte}DTE"            if dte is not None and status != "executed" else "",
-            f'<span style="font-family:monospace;font-size:10px;">{sym}</span>'
-                                   if sym and status == "executed" else "",
+            f'<span style="font-family:monospace;font-size:10px;">{sym}</span>' if sym else "",
         ]))
 
-        # Strike + DTE detail row for executed trades
-        executed_detail = ""
-        if status == "executed":
-            pills = []
-            if strike is not None:
-                strike_color = C["green"] if "call" in action else C["red"]
-                pills.append(f'<span style="font-size:12px;font-weight:800;font-family:monospace;background:{strike_color}22;border:1px solid {strike_color}55;border-radius:8px;padding:4px 10px;color:{strike_color};">STRIKE ${strike:,.2f}</span>')
-            if dte is not None:
-                dte_color = C["red"] if dte <= 3 else C["yellow"] if dte <= 7 else C["accent"]
-                pills.append(f'<span style="font-size:12px;font-weight:800;font-family:monospace;background:{dte_color}22;border:1px solid {dte_color}55;border-radius:8px;padding:4px 10px;color:{dte_color};">{dte} DTE</span>')
-            if expiry:
-                pills.append(f'<span style="font-size:11px;color:{C["muted"]};padding:4px 2px;">exp {expiry}</span>')
-            if pills:
-                executed_detail = f'<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px;">{"".join(pills)}</div>'
-
-        note = ""
-        if reason and status in ("rejected", "passed"):
-            border_c = C["red"] if status == "rejected" else C["orange"]
-            note = f'<div class="note" style="border-color:{border_c};">{reason[:300]}</div>'
+        pills = []
+        if strike is not None:
+            strike_color = C["green"] if "call" in action else C["red"]
+            pills.append(f'<span style="font-size:12px;font-weight:800;font-family:monospace;background:{strike_color}22;border:1px solid {strike_color}55;border-radius:8px;padding:4px 10px;color:{strike_color};">STRIKE ${strike:,.2f}</span>')
+        if dte is not None:
+            dte_color = C["red"] if dte <= 3 else C["yellow"] if dte <= 7 else C["accent"]
+            pills.append(f'<span style="font-size:12px;font-weight:800;font-family:monospace;background:{dte_color}22;border:1px solid {dte_color}55;border-radius:8px;padding:4px 10px;color:{dte_color};">{dte} DTE</span>')
+        if expiry:
+            pills.append(f'<span style="font-size:11px;color:{C["muted"]};padding:4px 2px;">exp {expiry}</span>')
+        executed_detail = f'<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px;">{"".join(pills)}</div>' if pills else ""
 
         analysis = _render_analysis_dropdown(signals, summary, reasoning, delta, gamma, theta, vega, spread)
 
@@ -796,8 +785,25 @@ def _render_scan(a: dict) -> str:
   </div>
   {executed_detail}
   <div style="color:{C['muted']};font-size:11px;margin-top:6px;">{meta}</div>
-  {note}
   {analysis}
+</div>"""
+
+    # Compact footer: scanned tickers not executed
+    if non_executed:
+        n_passed   = sum(1 for e in non_executed if e.get("status") == "passed")
+        n_rejected = sum(1 for e in non_executed if e.get("status") == "rejected")
+        n_skipped  = len(non_executed) - n_passed - n_rejected
+        parts = []
+        if n_skipped:  parts.append(f"{n_skipped} skipped")
+        if n_passed:   parts.append(f'<span style="color:{C["orange"]};">{n_passed} runner-up</span>')
+        if n_rejected: parts.append(f'<span style="color:{C["red"]};">{n_rejected} rejected</span>')
+        scanned_tickers = ", ".join(e.get("ticker","") for e in non_executed)
+        rows += f"""<div style="margin-top:10px;padding:10px 14px;background:{C['card2']};border-radius:8px;
+                               border:1px solid {C['border']};">
+  <div style="color:{C['muted']};font-size:11px;">
+    {len(non_executed)} of {len(entries)} scanned tickers not executed &nbsp;·&nbsp; {" &nbsp;·&nbsp; ".join(parts)}
+  </div>
+  <div style="color:{C['muted']};font-size:10px;margin-top:4px;opacity:0.6;">{scanned_tickers}</div>
 </div>"""
 
     return f"""<div class="card">
