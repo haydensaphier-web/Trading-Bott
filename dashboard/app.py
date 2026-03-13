@@ -12,7 +12,7 @@ import json
 import os
 import re
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 # Make bot modules importable
@@ -78,11 +78,12 @@ def logout():
 def dashboard():
     if not _logged_in():
         return redirect(url_for("login"))
-    alerts    = _load_alerts()
-    live      = _get_live_stats()
-    positions = _get_positions_detail()
-    now       = datetime.now(ET)
-    return _render_page(alerts, now, live, positions)
+    alerts        = _load_alerts()
+    live          = _get_live_stats()
+    positions     = _get_positions_detail()
+    closed_trades = _get_closed_trades()
+    now           = datetime.now(ET)
+    return _render_page(alerts, now, live, positions, closed_trades)
 
 
 @app.route("/api/alerts")
@@ -198,6 +199,17 @@ def _load_trades() -> list:
         return []
 
 
+def _get_closed_trades() -> list:
+    """Return closed (non-cancelled) trades, newest first."""
+    trades = _load_trades()
+    closed = [t for t in trades if t.get("closed") and t.get("outcome") not in (None, "cancelled")]
+    return sorted(
+        closed,
+        key=lambda t: ((t.get("close_date") or ""), (t.get("open_time") or "")),
+        reverse=True,
+    )
+
+
 def _get_positions_detail() -> list:
     """Return enriched open positions: Alpaca live data + parsed OCC + trades.json metadata."""
     try:
@@ -311,7 +323,7 @@ button:active { transform: scale(0.985); }
 
 # ── Dashboard render ───────────────────────────────────────────────────────────
 
-def _render_page(alerts: list, now: datetime, live: dict, positions: list) -> str:
+def _render_page(alerts: list, now: datetime, live: dict, positions: list, closed_trades: list) -> str:
     alert_html = "".join(_render_alert(a) for a in alerts) if alerts else (
         f'<div class="empty">No alerts yet — bot will populate this page on the next scan.</div>'
     )
@@ -445,6 +457,7 @@ details[open] > summary::before {{ content:'\25BC  Hide Analysis'; color:{C['gre
 <div class="tabs">
   <button class="tab-btn active" onclick="switchTab('activity',this)">Activity</button>
   <button class="tab-btn" onclick="switchTab('positions',this)">Positions <span style="background:{C['green']}18;color:{C['green']};border-radius:100px;padding:2px 8px;font-size:11px;font-weight:700;">{len(positions)}</span></button>
+  <button class="tab-btn" onclick="switchTab('closed',this)">Closed <span style="background:{C['blue']}18;color:{C['blue']};border-radius:100px;padding:2px 8px;font-size:11px;font-weight:700;">{len(closed_trades)}</span></button>
 </div>
 
 <div id="tab-activity" class="tab-pane active">
@@ -455,6 +468,10 @@ details[open] > summary::before {{ content:'\25BC  Hide Analysis'; color:{C['gre
 <div id="tab-positions" class="tab-pane">
 {_render_positions_tab(positions)}
 <div class="footer">Auto-refreshes every 30s</div>
+</div>
+
+<div id="tab-closed" class="tab-pane">
+{_render_closed_tab(closed_trades)}
 </div>
 
 <script>
@@ -603,6 +620,203 @@ def _render_positions_tab(positions: list) -> str:
 </div>'''
 
     return cards
+
+
+def _render_closed_tab(closed_trades: list) -> str:
+    if not closed_trades:
+        return f'<div class="empty">No closed trades yet — closed trades will appear here.</div>'
+
+    today_dt = date.today()
+    period_defs = [
+        ("1d",  "Today",    today_dt),
+        ("7d",  "1 Week",   today_dt - timedelta(days=6)),
+        ("1m",  "1 Month",  today_dt - timedelta(days=29)),
+        ("6m",  "6 Months", today_dt - timedelta(days=179)),
+        ("1y",  "1 Year",   today_dt - timedelta(days=364)),
+        ("all", "All Time", None),
+    ]
+
+    def _period_trades(cutoff):
+        if cutoff is None:
+            return closed_trades
+        iso = cutoff.isoformat()
+        return [t for t in closed_trades if (t.get("close_date") or "") >= iso]
+
+    def _stats_html(trades):
+        wins   = [t for t in trades if t.get("outcome") == "win"]
+        losses = [t for t in trades if t.get("outcome") == "loss"]
+        wr     = len(wins) / len(trades) if trades else 0.0
+        total  = sum(t.get("pnl_pct") or 0.0 for t in trades)
+        avg_w  = (sum(t.get("pnl_pct") or 0.0 for t in wins)   / len(wins))   if wins   else None
+        avg_l  = (sum(t.get("pnl_pct") or 0.0 for t in losses) / len(losses)) if losses else None
+        wr_c   = C["green"] if wr >= 0.5 else C["red"]
+        pnl_c  = C["green"] if total >= 0 else C["red"]
+        avg_parts = []
+        if avg_w is not None: avg_parts.append(f'<span style="color:{C["green"]};">{avg_w:+.1%} avg win</span>')
+        if avg_l is not None: avg_parts.append(f'<span style="color:{C["red"]};">{avg_l:+.1%} avg loss</span>')
+        avg_str = " &nbsp;·&nbsp; ".join(avg_parts) if avg_parts else "—"
+        return (
+            f'<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:16px;">'
+            f'<div class="stat-tile" style="padding:14px 16px;">'
+            f'<div class="stat-label">Trades</div>'
+            f'<div class="stat-big" style="color:{C["white"]};">{len(trades)}</div>'
+            f'<div class="stat-sub"><span style="color:{C["green"]};">{len(wins)}W</span> / <span style="color:{C["red"]};">{len(losses)}L</span></div>'
+            f'</div>'
+            f'<div class="stat-tile" style="padding:14px 16px;">'
+            f'<div class="stat-label">Win Rate</div>'
+            f'<div class="stat-big" style="color:{wr_c};">{wr:.0%}</div>'
+            f'<div class="stat-sub">of {len(trades)} closed</div>'
+            f'</div>'
+            f'<div class="stat-tile" style="padding:14px 16px;">'
+            f'<div class="stat-label">Total P&amp;L</div>'
+            f'<div class="stat-big" style="font-size:18px;color:{pnl_c};">{total:+.1%}</div>'
+            f'<div class="stat-sub" style="font-size:10px;">{avg_str}</div>'
+            f'</div>'
+            f'</div>'
+        )
+
+    # Pre-render stats panels per period (JS toggles visibility)
+    stats_sections = ""
+    for pid, _lbl, cutoff in period_defs:
+        disp = "block" if pid == "all" else "none"
+        stats_sections += f'<div id="cstats-{pid}" style="display:{disp};">{_stats_html(_period_trades(cutoff))}</div>'
+
+    # Period filter buttons
+    btns = ""
+    for pid, label, _cutoff in period_defs:
+        is_default = pid == "all"
+        bg  = C["card2"] if is_default else "transparent"
+        col = C["white"]  if is_default else C["muted"]
+        btns += (
+            f'<button class="subtab-btn" data-period="{pid}" onclick="filterClosed(\'{pid}\',this)" '
+            f'style="flex:1;padding:8px 4px;background:{bg};border:none;border-radius:8px;color:{col};'
+            f'font-size:11px;font-weight:600;cursor:pointer;font-family:inherit;transition:all 0.15s;">'
+            f'{label}</button>'
+        )
+
+    # Trade cards
+    reason_map = {
+        "stop":     (C["red"],    "STOP LOSS"),
+        "target":   (C["green"],  "TAKE PROFIT"),
+        "eod":      (C["blue"],   "EOD CLOSE"),
+        "trail":    (C["orange"], "TRAILING"),
+        "unfilled": (C["muted"],  "UNFILLED"),
+    }
+    cards_html = ""
+    for t in closed_trades:
+        ticker     = t.get("ticker", "")
+        action     = t.get("action", "")
+        sym        = t.get("option_symbol", "")
+        contracts  = t.get("contracts", 0)
+        premium    = t.get("premium")
+        open_date  = t.get("open_date", "—")
+        close_date = t.get("close_date") or "—"
+        pnl_pct    = t.get("pnl_pct") or 0.0
+        outcome    = t.get("outcome", "")
+        reason     = t.get("close_reason", "") or ""
+        bb_score   = t.get("bull_bear_score")
+
+        is_call  = "call" in action
+        type_lbl = "CALL" if is_call else "PUT"
+        type_col = C["green"] if is_call else C["red"]
+        pnl_col  = C["green"] if pnl_pct >= 0 else C["red"]
+        out_lbl  = "WIN" if outcome == "win" else "LOSS"
+        rsn_col, rsn_lbl = reason_map.get(reason, (C["muted"], reason.upper().replace("_", " ") if reason else "CLOSED"))
+
+        clamped  = max(-1.0, min(1.0, pnl_pct))
+        half     = int(abs(clamped) * 50)
+        bar_l    = 50 if pnl_pct >= 0 else 50 - half
+        cost_str = f"${premium * contracts * 100:,.0f} cost" if premium and contracts else ""
+
+        bb_html = ""
+        if bb_score is not None:
+            bb_fill = C["green"] if bb_score >= 0.65 else C["yellow"] if bb_score >= 0.45 else C["red"]
+            bb_html = (
+                f'<div style="margin-top:10px;">'
+                f'<div style="display:flex;justify-content:space-between;font-size:10px;color:{C["muted"]};margin-bottom:3px;">'
+                f'<span>ENTRY CONVICTION</span>'
+                f'<span style="color:{bb_fill};font-weight:700;">{bb_score:.2f}</span></div>'
+                f'<div class="score-bar"><div class="score-fill" style="width:{int(bb_score*100)}%;background:{bb_fill};"></div></div>'
+                f'</div>'
+            )
+
+        cards_html += (
+            f'<div class="pos-card" data-close-date="{close_date}">'
+            f'<div class="pos-top">'
+            f'<div>'
+            f'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">'
+            f'<span class="pos-ticker">{ticker}</span>'
+            f'<span style="font-size:11px;font-weight:800;padding:3px 10px;border-radius:10px;'
+            f'border:1px solid {type_col};color:{type_col};background:{type_col}22;">{type_lbl}</span>'
+            f'<span style="font-size:10px;font-weight:700;padding:2px 8px;border-radius:8px;'
+            f'color:{rsn_col};background:{rsn_col}18;border:1px solid {rsn_col}44;">{rsn_lbl}</span>'
+            f'</div>'
+            f'<div style="margin-top:5px;font-size:10px;font-family:monospace;color:{C["muted"]};">{sym}</div>'
+            f'<div style="margin-top:3px;font-size:11px;color:{C["muted"]};">'
+            f'{open_date} → {close_date}{(" · " + cost_str) if cost_str else ""}</div>'
+            f'</div>'
+            f'<div class="pos-pnl">'
+            f'<div style="font-size:22px;font-weight:800;color:{pnl_col};">{pnl_pct:+.1%}</div>'
+            f'<span style="font-size:10px;font-weight:700;padding:2px 8px;border-radius:8px;'
+            f'color:{pnl_col};background:{pnl_col}18;border:1px solid {pnl_col}44;">{out_lbl}</span>'
+            f'</div>'
+            f'</div>'
+            f'<div class="pnl-bar" style="height:6px;margin-top:10px;">'
+            f'<div class="pnl-fill" style="left:{bar_l}%;width:{half}%;background:{pnl_col};height:6px;"></div>'
+            f'</div>'
+            f'{bb_html}'
+            f'</div>'
+        )
+
+    js = (
+        f'<script>\n'
+        f'function filterClosed(period, btn) {{\n'
+        f'  document.querySelectorAll(\'.subtab-btn\').forEach(function(b) {{\n'
+        f'    b.style.background = \'transparent\';\n'
+        f'    b.style.color = \'{C["muted"]}\';\n'
+        f'  }});\n'
+        f'  btn.style.background = \'{C["card2"]}\';\n'
+        f'  btn.style.color = \'{C["white"]}\';\n'
+        f'  [\'1d\',\'7d\',\'1m\',\'6m\',\'1y\',\'all\'].forEach(function(p) {{\n'
+        f'    var el = document.getElementById(\'cstats-\' + p);\n'
+        f'    if (el) el.style.display = (p === period) ? \'block\' : \'none\';\n'
+        f'  }});\n'
+        f'  var today = new Date(); today.setHours(0,0,0,0);\n'
+        f'  var cutoff = null;\n'
+        f'  if (period === \'1d\')      {{ cutoff = new Date(today); }}\n'
+        f'  else if (period === \'7d\') {{ cutoff = new Date(today); cutoff.setDate(today.getDate() - 6); }}\n'
+        f'  else if (period === \'1m\') {{ cutoff = new Date(today); cutoff.setDate(today.getDate() - 29); }}\n'
+        f'  else if (period === \'6m\') {{ cutoff = new Date(today); cutoff.setDate(today.getDate() - 179); }}\n'
+        f'  else if (period === \'1y\') {{ cutoff = new Date(today); cutoff.setDate(today.getDate() - 364); }}\n'
+        f'  var visible = 0;\n'
+        f'  document.querySelectorAll(\'#closed-cards .pos-card\').forEach(function(card) {{\n'
+        f'    var d = card.getAttribute(\'data-close-date\');\n'
+        f'    var show = !cutoff || !d || new Date(d + \'T00:00:00\') >= cutoff;\n'
+        f'    card.style.display = show ? \'\' : \'none\';\n'
+        f'    if (show) visible++;\n'
+        f'  }});\n'
+        f'  var emptyEl = document.getElementById(\'closed-empty\');\n'
+        f'  if (emptyEl) emptyEl.style.display = visible === 0 ? \'\' : \'none\';\n'
+        f'  try {{ localStorage.setItem(\'closedPeriod\', period); }} catch(e) {{}}\n'
+        f'}}\n'
+        f'(function() {{\n'
+        f'  var saved = \'all\';\n'
+        f'  try {{ saved = localStorage.getItem(\'closedPeriod\') || \'all\'; }} catch(e) {{}}\n'
+        f'  var btn = document.querySelector(\'.subtab-btn[data-period="\' + saved + \'"]\');\n'
+        f'  if (btn) filterClosed(saved, btn);\n'
+        f'}})();\n'
+        f'</script>'
+    )
+
+    return (
+        f'<div style="display:flex;gap:4px;background:{C["card"]};border:1px solid {C["border"]};'
+        f'border-radius:12px;padding:4px;margin-bottom:16px;">{btns}</div>'
+        f'{stats_sections}'
+        f'<div id="closed-cards">{cards_html}</div>'
+        f'<div id="closed-empty" class="empty" style="display:none;">No trades in this period.</div>'
+        f'<div class="footer">Auto-refreshes every 30s &nbsp;·&nbsp; {len(closed_trades)} closed trades total</div>'
+        f'{js}'
+    )
 
 
 def _render_live_stats(live: dict) -> str:
