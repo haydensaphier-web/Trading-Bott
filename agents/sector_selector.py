@@ -23,14 +23,15 @@ Criteria for selection (in order of importance):
    Tech/growth stocks naturally have higher IV — that's fine. Avoid IV blowouts.
 5. TREND ALIGNMENT — prefer tickers with clear EMA structure (trending, not ranging)
 
-IMPORTANT: You MUST diversify across AT LEAST 2-3 different sectors. Do NOT put all 12 tickers \
+IMPORTANT: You MUST diversify across AT LEAST 3-4 different sectors. Do NOT concentrate all tickers \
 in one sector — if that sector has elevated IV, we'd skip everything. Mix sectors like:
-  - 4-5 from the primary hot sector (strongest catalyst/trend)
-  - 3-4 from a secondary sector with different dynamics
+  - 6-7 from the primary hot sector (strongest catalyst/trend)
+  - 5-6 from a secondary sector with different dynamics
+  - 3-4 from a tertiary sector
   - 2-3 from a stable/defensive sector (healthcare, consumer staples, utilities, financials)
     to ensure we always have some lower-IV tradeable names
 
-Select 12 tickers that are:
+Select 20 tickers that are:
 - Highly liquid and optionable (S&P 500 components or major sector ETFs preferred)
 - Currently trading with clear directional bias and upcoming catalysts
 - Avoid tickers near earnings if IV is already elevated (we'd be paying too much premium)
@@ -43,7 +44,7 @@ Respond with valid JSON only:
 {
   "sector": "<primary sector name> + <secondary sector>",
   "reasoning": "<2-3 sentences: why these sectors, what catalysts, and why good for single-leg options>",
-  "tickers": ["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "T10", "T11", "T12"],
+  "tickers": ["T1", "T2", ..., "T20"],
   "bias": "bull" | "bear" | "neutral"
 }
 """
@@ -64,7 +65,7 @@ class SectorSelectorAgent:
         try:
             message = self._claude.messages.create(
                 model=config.CLAUDE_FAST_MODEL,
-                max_tokens=256,
+                max_tokens=400,
                 temperature=1,
                 system="You are an expert market analyst. Respond with valid JSON only.",
                 messages=[{"role": "user", "content": SECTOR_PROMPT}],
@@ -78,7 +79,7 @@ class SectorSelectorAgent:
             selection = SectorSelection(
                 sector=data["sector"],
                 reasoning=data["reasoning"],
-                tickers=data["tickers"][:12],
+                tickers=data["tickers"][:20],
                 bias=data.get("bias", "neutral"),
             )
             logger.info(

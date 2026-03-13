@@ -62,11 +62,12 @@ _HARD_STOP_PCT = _load_hard_stop()
 SCAN_TIMES = [
     (9, 15),   # Pre-market — catches overnight movers before open (dry-run safe, market may not be open)
     (9, 45),   # After open settles — direction established
-    (10, 15),  # Early momentum confirmation (tightened from 10:30)
+    (10, 15),  # Early momentum confirmation
     (11, 0),   # Late morning — trend solidified
+    (12, 15),  # Midday — lunch-hour momentum / consolidation breakouts
+    (13, 15),  # Early afternoon — pre-final-hour setups
     (14, 0),   # Post-lunch — reversal or continuation signal
-    # 13:15 replaced by 14:00 for better post-lunch timing
-    # 14:30 kept removed — only 75 min to EOD
+    # 14:30 kept removed — only 75 min to EOD; hold decisions at 15:30
 ]
 
 
@@ -116,11 +117,41 @@ async def get_regime() -> MarketRegime:
     return _regime_cache["regime"]
 
 
+def reconcile_open_trades():
+    """
+    On startup: cancel any tracker-open trades with no live Alpaca position.
+    Catches ghost trades (orders placed but never filled — e.g. pre-market options).
+    Safe to call even with no positions (overnight / weekend startup).
+    """
+    try:
+        alpaca = AlpacaClient()
+        live_symbols = {p.symbol for p in alpaca.get_open_positions()}
+        trades = _tracker.get_open_trades()
+        for trade in trades:
+            sym = trade["option_symbol"]
+            if sym not in live_symbols:
+                logger.warning(
+                    f"[Reconcile] {sym} is open in tracker but not in Alpaca — "
+                    f"marking as unfilled/cancelled"
+                )
+                _tracker.cancel_ghost_trade(sym)
+    except Exception as e:
+        logger.error(f"[Reconcile] Failed: {e}")
+
+
 async def run_scan(dry_run: bool = False, opening_scan: bool = False, pre_market: bool = False):
     """Select hot sector, analyze tickers, place trades, email summary."""
-    if not dry_run and not pre_market and not await asyncio.to_thread(market_is_open):
-        logger.info("[Main] Market is closed — skipping scan")
-        return
+    from datetime import datetime as _dt
+    logger.info(f"[Main] run_scan fired at {_dt.now(ET).strftime('%H:%M:%S')} ET | dry_run={dry_run} pre_market={pre_market}")
+    if not dry_run and not pre_market:
+        try:
+            is_open = await asyncio.wait_for(asyncio.to_thread(market_is_open), timeout=10)
+        except asyncio.TimeoutError:
+            logger.error("[Main] market_is_open timed out after 10s — assuming open to avoid scan loss")
+            is_open = True
+        if not is_open:
+            logger.info("[Main] Market is closed — skipping scan")
+            return
 
     # ── Market regime gate ───────────────────────────────────────────────────
     regime = await get_regime()
@@ -161,8 +192,13 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False, pre_market
         result.score = execution_agent.score_result(result)
         analyzed.append((decision, result))
 
-    # ── Pick the top 2 trades this period (if quality is there) ──
-    MAX_TRADES_PER_SCAN = 2
+    # ── Pick the top trades this period (if quality is there) ──
+    MAX_TRADES_PER_SCAN = 3
+
+    # Cap by available position slots (never exceed 5 open positions)
+    open_count = len(alpaca.get_open_positions()) if not dry_run else 0
+    available_slots = max(0, config.MAX_OPEN_POSITIONS - open_count)
+    max_new_trades = min(MAX_TRADES_PER_SCAN, available_slots) if not dry_run else MAX_TRADES_PER_SCAN
 
     # Filter out tickers on cooldown (lost today — no re-entry)
     from datetime import date as _date
@@ -185,7 +221,7 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False, pre_market
         key=lambda pair: (abs(pair[0].bull_bear_score - 0.50), pair[1].score),
         reverse=True,
     )
-    winners = candidates[:MAX_TRADES_PER_SCAN]
+    winners = candidates[:max_new_trades]
     winner_tickers = {d.ticker for d, r in winners}
     for wd, wr in winners:
         conviction = abs(wd.bull_bear_score - 0.50) * 2
@@ -332,32 +368,41 @@ async def sl_tp_monitor(dry_run: bool = False):
         return
     from agents.risk_manager import RiskManagementAgent
     alpaca = AlpacaClient()
-    order_mgr = OrderManager(alpaca)
     alerts_agent = AlertsAgent()
 
     positions = alpaca.get_open_positions()
-    if positions:
-        signals = RiskManagementAgent().evaluate_all(positions)
-        if not dry_run:
-            from datetime import date as _date
-            today_str = _date.today().isoformat()
-            for sig in signals:
-                if sig.action in ("stop", "target"):
-                    _tracker.record_close(sig.symbol, sig.pnl_pct, sig.action)
-                    # Cooldown: if stopped out at a loss, block re-entry today
-                    if sig.action == "stop" and sig.pnl_pct < 0:
-                        ticker = sig.symbol
-                        # Extract ticker from OCC symbol
-                        i = 0
-                        while i < len(ticker) and ticker[i].isalpha():
-                            i += 1
-                        ticker = ticker[:i]
-                        _ticker_cooldown[ticker] = today_str
-                        logger.info(f"[Main] Cooldown set: {ticker} — no re-entry today")
-        order_mgr.check_sl_tp(dry_run=dry_run)
-        await asyncio.to_thread(alerts_agent.send_sl_tp_alert, signals, dry_run)
-    else:
-        order_mgr.check_sl_tp(dry_run=dry_run)
+    if not positions:
+        logger.info("[OrderManager] SL/TP check: no open positions")
+        return
+
+    # Single evaluation — record_close and position close use the same signal
+    # (previously two separate evaluate_all calls caused mismatches: e.g. TRAIL
+    # on first pass, TARGET on second, so record_close was never called for TARGET)
+    signals = RiskManagementAgent().evaluate_all(positions)
+
+    from datetime import date as _date
+    today_str = _date.today().isoformat()
+
+    for sig in signals:
+        if sig.action in ("stop", "target"):
+            logger.info(f"[OrderManager] {sig.action.upper()} — {sig.symbol} | {sig.reasoning}")
+            if not dry_run:
+                _tracker.record_close(sig.symbol, sig.pnl_pct, sig.action)
+                alpaca.close_position(sig.symbol)
+                if sig.action == "stop" and sig.pnl_pct < 0:
+                    ticker = sig.symbol
+                    i = 0
+                    while i < len(ticker) and ticker[i].isalpha():
+                        i += 1
+                    ticker = ticker[:i]
+                    _ticker_cooldown[ticker] = today_str
+                    logger.info(f"[Main] Cooldown set: {ticker} — no re-entry today")
+        elif sig.action == "trail":
+            logger.info(f"[OrderManager] TRAIL — {sig.symbol} | {sig.reasoning}")
+        else:
+            logger.info(f"[OrderManager] HOLD — {sig.symbol} | {sig.reasoning}")
+
+    await asyncio.to_thread(alerts_agent.send_sl_tp_alert, signals, dry_run)
 
 
 async def auto_shutdown():
@@ -561,6 +606,7 @@ async def run_scheduler(dry_run: bool = False):
 
 async def main():
     args = parse_args()
+    reconcile_open_trades()
     if args.once:
         await run_scan(dry_run=args.dry_run, opening_scan=True)
         return

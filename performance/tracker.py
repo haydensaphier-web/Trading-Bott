@@ -175,17 +175,44 @@ class PerformanceTracker:
         )
         self._update_weights(trade)
 
+    def get_open_trades(self) -> list[dict]:
+        """Return all trades currently marked as open (closed=False)."""
+        return [t for t in self._trades if not t["closed"]]
+
+    def cancel_ghost_trade(self, option_symbol: str):
+        """
+        Mark an open trade as cancelled (order never filled).
+        Used during startup reconciliation when tracker has an open trade
+        but no matching Alpaca position exists.
+        """
+        trade = self._find_open_trade(option_symbol)
+        if trade is None:
+            logger.warning(f"[Tracker] cancel_ghost_trade: no open trade for {option_symbol}")
+            return
+        trade.update({
+            "closed":       True,
+            "pnl_pct":      0.0,
+            "outcome":      "cancelled",
+            "close_reason": "unfilled",
+            "close_date":   date.today().isoformat(),
+        })
+        self._save_json(TRADES_FILE, self._trades)
+        logger.info(f"[Tracker] Cancelled ghost trade: {option_symbol} (order never filled)")
+
     def get_weights(self) -> dict[str, float]:
         return self._wdata["weights"].copy()
 
     def get_daily_stats(self) -> dict:
         today        = date.today().isoformat()
-        today_closed = [t for t in self._trades if t.get("close_date") == today and t["closed"]]
-        today_opened = [t for t in self._trades if t.get("open_date") == today]
+        today_closed = [t for t in self._trades if t.get("close_date") == today and t["closed"]
+                        and t.get("outcome") != "cancelled"]
+        today_opened = [t for t in self._trades if t.get("open_date") == today
+                        and t.get("outcome") != "cancelled"]
         wins         = [t for t in today_closed if t["outcome"] == "win"]
         losses       = [t for t in today_closed if t["outcome"] == "loss"]
 
-        all_closed   = [t for t in self._trades if t["closed"] and t["pnl_pct"] is not None]
+        all_closed   = [t for t in self._trades if t["closed"] and t["pnl_pct"] is not None
+                        and t.get("outcome") != "cancelled"]
         all_wins     = [t for t in all_closed if t["outcome"] == "win"]
         all_losses   = [t for t in all_closed if t["outcome"] == "loss"]
 
@@ -289,7 +316,8 @@ class PerformanceTracker:
           4. Trail trigger — when to start protecting gains
         Returns the updated risk params dict.
         """
-        all_closed = [t for t in self._trades if t["closed"] and t["pnl_pct"] is not None]
+        all_closed = [t for t in self._trades if t["closed"] and t["pnl_pct"] is not None
+                      and t.get("outcome") != "cancelled"]
         if len(all_closed) < 3:
             logger.info("[Tracker] EOD learning: not enough trades yet for optimization")
             return self._risk_params
