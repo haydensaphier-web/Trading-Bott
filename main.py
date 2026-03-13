@@ -141,9 +141,17 @@ def reconcile_open_trades():
 
 async def run_scan(dry_run: bool = False, opening_scan: bool = False, pre_market: bool = False):
     """Select hot sector, analyze tickers, place trades, email summary."""
-    if not dry_run and not pre_market and not await asyncio.to_thread(market_is_open):
-        logger.info("[Main] Market is closed — skipping scan")
-        return
+    from datetime import datetime as _dt
+    logger.info(f"[Main] run_scan fired at {_dt.now(ET).strftime('%H:%M:%S')} ET | dry_run={dry_run} pre_market={pre_market}")
+    if not dry_run and not pre_market:
+        try:
+            is_open = await asyncio.wait_for(asyncio.to_thread(market_is_open), timeout=10)
+        except asyncio.TimeoutError:
+            logger.error("[Main] market_is_open timed out after 10s — assuming open to avoid scan loss")
+            is_open = True
+        if not is_open:
+            logger.info("[Main] Market is closed — skipping scan")
+            return
 
     # ── Market regime gate ───────────────────────────────────────────────────
     regime = await get_regime()
