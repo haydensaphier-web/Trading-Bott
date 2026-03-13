@@ -62,11 +62,12 @@ _HARD_STOP_PCT = _load_hard_stop()
 SCAN_TIMES = [
     (9, 15),   # Pre-market — catches overnight movers before open (dry-run safe, market may not be open)
     (9, 45),   # After open settles — direction established
-    (10, 15),  # Early momentum confirmation (tightened from 10:30)
+    (10, 15),  # Early momentum confirmation
     (11, 0),   # Late morning — trend solidified
+    (12, 15),  # Midday — lunch-hour momentum / consolidation breakouts
+    (13, 15),  # Early afternoon — pre-final-hour setups
     (14, 0),   # Post-lunch — reversal or continuation signal
-    # 13:15 replaced by 14:00 for better post-lunch timing
-    # 14:30 kept removed — only 75 min to EOD
+    # 14:30 kept removed — only 75 min to EOD; hold decisions at 15:30
 ]
 
 
