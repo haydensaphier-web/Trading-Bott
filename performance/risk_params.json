@@ -1,7 +1,7 @@
 {
   "breakeven_threshold": 0.11,
   "breakeven_min_checks": 3,
-  "stop_loss_pct": -0.1,
+  "stop_loss_pct": 0.0,
   "take_profit_pct": 0.3,
   "trail_trigger_ratio": 0.3,
   "eod_tp_scale": {
@@ -14,21 +14,20 @@
     "3": -0.2,
     "5": -0.25
   },
-  "last_updated": "2026-03-12",
+  "last_updated": "2026-03-13",
   "learning_notes": [
     "Breakeven raised 11% \u2192 8%: stop-wins avg 2.8% (too small), max 4.9%",
-    "Stop tightened -20% \u2192 -15%: avg loss -30.8% gaps through stop",
-    "Target lowered 30% \u2192 30%: no target hits, best win was 8.7%",
-    "Trail trigger lowered 30% \u2192 30%: median win only 2.9%",
-    "CRITICAL: Loss/win asymmetry \u2014 avg loss 30.8% vs avg win 3.4% (9.1x). Tightening stops and raising breakeven."
+    "Stop tightened -10% \u2192 -5%: avg loss -30.8% gaps through stop",
+    "Trail trigger lowered 30% \u2192 30%: median win only 3.9%",
+    "CRITICAL: Loss/win asymmetry \u2014 avg loss 30.8% vs avg win 6.9% (4.5x). Tightening stops and raising breakeven."
   ],
   "stats_snapshot": {
-    "total_trades": 18,
-    "win_rate": 0.4444444444444444,
-    "avg_win": 0.0339,
+    "total_trades": 21,
+    "win_rate": 0.5238095238095238,
+    "avg_win": 0.069,
     "avg_loss": -0.3082,
     "stop_wins": 6,
-    "target_wins": 0,
+    "target_wins": 1,
     "eod_wins": 1
   },
   "hold_threshold": 55
