@@ -482,6 +482,9 @@ class PerformanceTracker:
         # ── 7. Generate quantstats performance report ─────────────────────────
         self._generate_quantstats_report(all_closed)
 
+        # ── 8. Run statistical significance analysis ──────────────────────────
+        self._run_strategy_analysis(all_closed, notes)
+
         # ── Save updated params ──────────────────────────────────────────────
         self._risk_params.update({
             "breakeven_threshold": round(new_be, 4),
@@ -557,6 +560,28 @@ class PerformanceTracker:
                 f"(from {len(overnight)} overnight holds)"
             )
         return optimal
+
+    def _run_strategy_analysis(self, all_closed: list, notes: list):
+        """
+        Run full statistical significance analysis on closed trades.
+        Appends key actionable findings to learning notes and saves
+        detailed results to performance/strategy_stats.json.
+        """
+        try:
+            from performance.strategy_analyzer import StrategyAnalyzer
+            analyzer = StrategyAnalyzer()
+            result   = analyzer.analyze(all_closed)
+            if result.get("insufficient_data"):
+                return
+            grade   = result.get("grade", "?")
+            signals = result.get("actionable_signals", [])
+            notes.append(f"[StatAnalysis] Strategy grade: {grade} | {len(signals)} signals")
+            # Surface the most critical signals into the daily learning notes
+            critical = [s for s in signals if s.startswith("CRITICAL") or s.startswith("AGENT EDGE")]
+            for sig in critical[:3]:  # cap at 3 to avoid log noise
+                notes.append(f"[StatAnalysis] {sig}")
+        except Exception as exc:
+            logger.warning(f"[Tracker] Strategy analysis failed (non-fatal): {exc}")
 
     def _generate_quantstats_report(self, all_closed: list):
         """

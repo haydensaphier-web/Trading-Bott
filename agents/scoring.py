@@ -18,12 +18,14 @@ Returns:
   summary : 1-2 sentence plain-English explanation
 """
 
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from pydantic import BaseModel
 from agents.technical import TechnicalSignal
 from agents.options_signals import OptionsSignal
 from agents.sentiment import SentimentSignal
 from agents.llm_analysis import LLMSignal
+if TYPE_CHECKING:
+    from agents.orderflow import OrderFlowSignal
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -162,10 +164,11 @@ class ScoringAgent:
         opts: OptionsSignal,
         sent: SentimentSignal,
         llm: LLMSignal,
+        flow: "Optional[OrderFlowSignal]" = None,
     ) -> ScoreResult:
         """Compute weighted bull/bear score using Claude Haiku."""
         return self.score_with_context(
-            ticker, current_price, tech, opts, sent, llm,
+            ticker, current_price, tech, opts, sent, llm, flow=flow,
         )
 
     def score_with_context(
@@ -178,6 +181,7 @@ class ScoringAgent:
         llm: LLMSignal,
         vol_regime: str = "normal",
         perf_context: dict | None = None,
+        flow: "Optional[OrderFlowSignal]" = None,
     ) -> ScoreResult:
         """
         Compute bull/bear score deterministically from weighted agent signals.
@@ -189,7 +193,7 @@ class ScoringAgent:
 
         # ── Deterministic score from weighted agent signals ────────────────
         score, component_scores = self._compute_deterministic_score(
-            tech, opts, sent, llm, vol_regime, loss_streak,
+            tech, opts, sent, llm, vol_regime, loss_streak, flow=flow,
         )
 
         # ── Deterministic summary (no LLM call — score is already computed) ──
@@ -220,6 +224,7 @@ class ScoringAgent:
         llm: LLMSignal,
         vol_regime: str,
         loss_streak: int,
+        flow: "Optional[OrderFlowSignal]" = None,
     ) -> tuple[float, dict]:
         """
         Deterministic bull/bear score from weighted agent signals.
@@ -339,6 +344,35 @@ class ScoringAgent:
             streak_above_2 = loss_streak - 2
             bias_pct = min(0.05 * streak_above_2, 0.15)
             score = score + (0.50 - score) * bias_pct
+
+        # ── Order flow modifier ─────────────────────────────────────────────
+        # Flow acts as a confirmation/contradiction overlay (max ±0.10).
+        # Regime-aware: in elevated/crisis, only confirmed flow counts.
+        # GEX regime: negative GEX (amplifies moves) strengthens flow signal.
+        if flow and flow.direction != "neutral":
+            trade_direction = "bull" if score > 0.5 else "bear"
+            flow_matches = flow.direction == trade_direction
+
+            # Base modifier from flow confidence
+            base_modifier = flow.confidence * 0.08  # 0–0.08
+
+            # GEX amplification bonus: negative GEX = moves amplified = edge stronger
+            if flow.gex_regime == "negative":
+                base_modifier = min(base_modifier + 0.02, 0.10)
+
+            # Only apply if regime threshold met (elevated/crisis require stronger flow)
+            if flow.regime_threshold_met:
+                if flow_matches:
+                    score += base_modifier    # flow confirms → boost conviction
+                else:
+                    score -= base_modifier    # flow contradicts → reduce conviction
+            elif flow.flow_available and flow.flow_imbalance is not None:
+                # Sub-threshold: apply 40% of modifier (partial confirmation)
+                partial = base_modifier * 0.40
+                if flow_matches:
+                    score += partial
+                else:
+                    score -= partial
 
         score = round(max(0.0, min(1.0, score)), 4)
         return score, component_scores

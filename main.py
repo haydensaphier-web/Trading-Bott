@@ -181,7 +181,7 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False, pre_market
     alpaca = AlpacaClient()
     order_mgr = OrderManager(alpaca)
 
-    decisions = await orchestrator.run_watchlist(watchlist)
+    decisions = await orchestrator.run_watchlist(watchlist, regime=regime.regime)
 
     # ── Analyze all decisions (dry run) to score candidates ──
     analyzed = []

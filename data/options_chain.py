@@ -68,6 +68,14 @@ class OptionsChainClient:
                 bid = float(snap.latest_quote.bid_price) if snap and snap.latest_quote else 0.0
                 ask = float(snap.latest_quote.ask_price) if snap and snap.latest_quote else 0.0
 
+                # Today's volume from daily bar (used by OrderFlowAgent for premium flow)
+                daily_vol = 0
+                if snap and hasattr(snap, "daily_bar") and snap.daily_bar:
+                    try:
+                        daily_vol = int(snap.daily_bar.volume or 0)
+                    except Exception:
+                        daily_vol = 0
+
                 rows.append({
                     "symbol": sym,
                     "underlying": contract.underlying_symbol,
@@ -78,6 +86,7 @@ class OptionsChainClient:
                     "close_price": float(contract.close_price) if contract.close_price else 0.0,
                     "bid": bid,
                     "ask": ask,
+                    "volume": daily_vol,
                     "delta": float(greeks.delta) if greeks and greeks.delta is not None else None,
                     "gamma": float(greeks.gamma) if greeks and greeks.gamma is not None else None,
                     "theta": float(greeks.theta) if greeks and greeks.theta is not None else None,

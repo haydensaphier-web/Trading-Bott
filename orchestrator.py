@@ -6,6 +6,7 @@ from typing import Optional
 import anthropic
 from agents.technical import TechnicalAgent, TechnicalSignal
 from agents.options_signals import OptionsSignalsAgent, OptionsSignal
+from agents.orderflow import OrderFlowAgent, OrderFlowSignal
 from agents.sentiment import SentimentAgent, SentimentSignal
 from agents.llm_analysis import LLMAnalysisAgent, LLMSignal
 from agents.scoring import ScoringAgent
@@ -54,6 +55,7 @@ ORCHESTRATOR_USER_TEMPLATE = """\
 Ticker: {ticker}
 Current Price: ${current_price:.2f}
 Analysis Date: {today}
+Market Regime: {market_regime}
 
 === SUB-AGENT SIGNALS ===
 
@@ -92,14 +94,26 @@ Analysis Date: {today}
   Key Levels: {key_levels}
   Options Suitability: {options_suitable} — {options_note}
 
+[5] Order Flow Analysis:
+  Direction: {flow_direction} | Confidence: {flow_confidence:.0%}
+  GEX: {flow_gex_total} ({flow_gex_regime}) | Flip level: ${flow_gex_flip}
+  Net Delta OI (DEX): {flow_net_delta_oi} ({flow_dex_dir}) — delta-weighted OI skew
+  Premium Flow: calls ${flow_call_k}k vs puts ${flow_put_k}k | Imbalance: {flow_imbalance}
+  Bar Aggression: {flow_bar_aggression:.2f} (>0.7=buying, <0.3=selling, 0.5=neutral)
+  Regime threshold met: {flow_regime_ok}
+  Note: {flow_reasoning}
+  Context: Negative GEX = moves amplified (good for option buyers). Flow imbalance = today's real money direction.
+
 === DECISION ===
 Based on the above signals, make a final single-leg trade decision (buy_call | buy_put | skip).
 Trade when 2+ agents align directionally with conviction. Volume strengthens the signal but don't skip solely on low volume.
 No trades on pending patterns alone. Bias toward TRADING when signals align — skipping everything is not profitable.
+Order flow confirms or contradicts — use it as a tiebreaker when agents 2-3 are split.
+In elevated/crisis regimes, require flow to confirm direction before taking borderline trades.
 """
 
 
-def _compute_quant_prescore(tech_signal, options_signal) -> float:
+def _compute_quant_prescore(tech_signal, options_signal, flow_signal=None) -> float:
     """
     Fast quantitative pre-score using only deterministic agent signals.
     No LLM calls. Used to decide whether to escalate to LLM agents.
@@ -142,6 +156,15 @@ def _compute_quant_prescore(tech_signal, options_signal) -> float:
         opts_s = 0.30
 
     score = 0.55 * tech_s + 0.45 * opts_s + ema200_bias
+
+    # Order flow nudge: small boost/cut when flow confirms or contradicts
+    if flow_signal and flow_signal.direction != "neutral" and flow_signal.regime_threshold_met:
+        flow_push = flow_signal.confidence * 0.08  # max ±0.08
+        if flow_signal.direction == "bull":
+            score += flow_push
+        else:
+            score -= flow_push
+
     return round(max(0.0, min(1.0, score)), 3)
 
 
@@ -152,11 +175,12 @@ class Orchestrator:
         self._options_chain = OptionsChainClient()
         self._technical = TechnicalAgent()
         self._options_signals = OptionsSignalsAgent()
+        self._orderflow = OrderFlowAgent()
         self._sentiment = SentimentAgent()
         self._llm_analysis = LLMAnalysisAgent()
         self._scoring = ScoringAgent(weights=weights)
 
-    async def analyze_ticker(self, ticker: str) -> TradeDecision:
+    async def analyze_ticker(self, ticker: str, regime: str = "normal") -> TradeDecision:
         """
         Analyze ticker with a tiered LLM cost-gate:
 
@@ -181,9 +205,10 @@ class Orchestrator:
         current_price = float(ohlcv["close"].iloc[-1])
         chain = await asyncio.to_thread(self._options_chain.get_chain, ticker)
 
-        tech_signal, options_signal = await asyncio.gather(
+        tech_signal, options_signal, flow_signal = await asyncio.gather(
             asyncio.to_thread(self._technical.run, ticker, ohlcv),
             asyncio.to_thread(self._options_signals.run, ticker, chain, current_price, ohlcv),
+            asyncio.to_thread(self._orderflow.run, ticker, chain, current_price, ohlcv, regime),
         )
 
         # Early exit: extremely high IV blocks LLM calls
@@ -231,7 +256,7 @@ class Orchestrator:
 
         # Quantitative pre-filter: compute preliminary score from quant signals only
         # Only escalate to LLM if quant signals suggest a possible trade
-        quant_score = _compute_quant_prescore(tech_signal, options_signal)
+        quant_score = _compute_quant_prescore(tech_signal, options_signal, flow_signal)
         if 0.43 <= quant_score <= 0.57:
             logger.info(
                 f"[Orchestrator] {ticker}: quant_score={quant_score:.3f} in neutral zone "
@@ -270,12 +295,12 @@ class Orchestrator:
             asyncio.to_thread(
                 self._call_orchestrator,
                 ticker, current_price,
-                tech_signal, options_signal, sentiment_signal, llm_signal,
+                tech_signal, options_signal, sentiment_signal, llm_signal, flow_signal,
             ),
             asyncio.to_thread(
                 self._scoring.score,
                 ticker, current_price,
-                tech_signal, options_signal, sentiment_signal, llm_signal,
+                tech_signal, options_signal, sentiment_signal, llm_signal, flow_signal,
             ),
         )
 
@@ -400,6 +425,22 @@ class Orchestrator:
             "options_max_pain":  options_signal.max_pain,
             "options_iv_skew":   options_signal.iv_skew,
             "options_reasoning": options_signal.reasoning,
+            # ── Order Flow ──
+            "flow_direction":       flow_signal.direction,
+            "flow_confidence":      flow_signal.confidence,
+            "flow_gex_total":       flow_signal.gex_total,
+            "flow_gex_flip":        flow_signal.gex_flip_price,
+            "flow_gex_regime":      flow_signal.gex_regime,
+            "flow_net_delta_oi":    flow_signal.net_delta_oi,
+            "flow_dex_dir":         flow_signal.dex_directional,
+            "flow_call_premium_k":  flow_signal.call_premium_flow,
+            "flow_put_premium_k":   flow_signal.put_premium_flow,
+            "flow_imbalance":       flow_signal.flow_imbalance,
+            "flow_available":       flow_signal.flow_available,
+            "flow_bar_aggression":  flow_signal.bar_aggression,
+            "flow_regime":          flow_signal.regime,
+            "flow_regime_ok":       flow_signal.regime_threshold_met,
+            "flow_reasoning":       flow_signal.reasoning,
         }
         _cache[ticker] = (time.time(), decision)
         return decision
@@ -412,6 +453,7 @@ class Orchestrator:
         opts: OptionsSignal,
         sent: SentimentSignal,
         llm: LLMSignal,
+        flow: Optional[OrderFlowSignal] = None,
     ) -> TradeDecision:
         tech_close = tech.indicators.get("close", current_price)
         tech_ema50 = tech.indicators.get("ema50", current_price)
@@ -427,10 +469,14 @@ class Orchestrator:
         )
         confluences = tech.indicators.get("confluences", [])
 
+        # ── Order flow fields (safe defaults when signal is None) ─────────────
+        _flow = flow or OrderFlowSignal(ticker=ticker)
+        _fi   = _flow.flow_imbalance
         user_prompt = ORCHESTRATOR_USER_TEMPLATE.format(
             ticker=ticker,
             current_price=current_price,
             today=date.today().isoformat(),
+            market_regime=_flow.regime.upper(),
             tech_direction=tech.direction,
             tech_confidence=tech.confidence,
             rsi=tech.indicators.get("rsi", 50),
@@ -478,6 +524,19 @@ class Orchestrator:
             key_levels=llm.key_levels,
             options_suitable=llm.options_suitable,
             options_note=llm.options_note or "N/A",
+            flow_direction=_flow.direction,
+            flow_confidence=_flow.confidence,
+            flow_gex_total=f"{_flow.gex_total:.0f}" if _flow.gex_total is not None else "N/A",
+            flow_gex_regime=_flow.gex_regime,
+            flow_gex_flip=f"{_flow.gex_flip_price:.2f}" if _flow.gex_flip_price is not None else "N/A",
+            flow_net_delta_oi=f"{_flow.net_delta_oi:.0f}" if _flow.net_delta_oi is not None else "N/A",
+            flow_dex_dir=_flow.dex_directional,
+            flow_call_k=f"{_flow.call_premium_flow:.0f}" if _flow.call_premium_flow is not None else "N/A",
+            flow_put_k=f"{_flow.put_premium_flow:.0f}" if _flow.put_premium_flow is not None else "N/A",
+            flow_imbalance=f"{_fi:+.3f}" if _fi is not None else "N/A",
+            flow_bar_aggression=_flow.bar_aggression,
+            flow_regime_ok=_flow.regime_threshold_met,
+            flow_reasoning=_flow.reasoning[:120],
         )
 
         try:
@@ -516,12 +575,12 @@ class Orchestrator:
                 reasoning=f"Orchestrator error: {e}",
             )
 
-    async def run_watchlist(self, watchlist: list[str]) -> list[TradeDecision]:
+    async def run_watchlist(self, watchlist: list[str], regime: str = "normal") -> list[TradeDecision]:
         """Analyze all tickers and return trade decisions."""
 
         async def _analyze_with_timeout(ticker: str) -> TradeDecision:
             try:
-                return await asyncio.wait_for(self.analyze_ticker(ticker), timeout=90)
+                return await asyncio.wait_for(self.analyze_ticker(ticker, regime=regime), timeout=90)
             except asyncio.TimeoutError:
                 logger.warning(f"[Orchestrator] {ticker}: timed out after 90s — skipping")
                 return TradeDecision(action="skip", ticker=ticker, reasoning="Analysis timed out after 90s")
