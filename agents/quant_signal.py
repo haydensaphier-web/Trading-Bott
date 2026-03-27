@@ -239,15 +239,15 @@ def _atm_iv(chain: pd.DataFrame, current_price: float, direction: str = "call") 
     if side.empty:
         # Fall back to the other side
         side = chain.copy()
-    if "implied_volatility" not in side.columns:
+    if "iv" not in side.columns:
         return None
-    side = side.dropna(subset=["implied_volatility"])
+    side = side.dropna(subset=["iv"])
     if side.empty:
         return None
     side["_dist"] = (side["strike"] - current_price).abs()
     # Take nearest 2 strikes by distance
     nearest = side.nsmallest(2, "_dist")
-    iv_val = float(nearest["implied_volatility"].mean())
+    iv_val = float(nearest["iv"].mean())
     return iv_val if iv_val > 0 else None
 
 

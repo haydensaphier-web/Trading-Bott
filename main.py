@@ -7,6 +7,7 @@ Usage:
 """
 import argparse
 import asyncio
+import os
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -669,7 +670,8 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False):
             decision.ticker,
             decision.action,
             decision.bull_bear_score,
-            result.current_price if hasattr(result, "current_price") and result.current_price else 0.0,
+            (result.current_price if hasattr(result, "current_price") and result.current_price else None)
+            or decision.signals.get("current_price") or 0.0,
             decision.signals,
             regime.regime,
         )

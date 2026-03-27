@@ -113,9 +113,9 @@ class Orchestrator:
                 logger.debug(f"[Orchestrator] {ticker}: cache hit")
                 return cached
 
-        # Fetch OHLCV (260 days for valid EMA200)
+        # Fetch OHLCV (400 calendar days → ~280 trading bars, required for valid EMA200)
         try:
-            ohlcv = await asyncio.to_thread(self._market_data.get_ohlcv, ticker, 260)
+            ohlcv = await asyncio.to_thread(self._market_data.get_ohlcv, ticker, 400)
         except Exception as e:
             logger.warning(f"[Orchestrator] {ticker}: OHLCV fetch failed — {e}")
             decision = TradeDecision(action="skip", ticker=ticker,
@@ -206,6 +206,7 @@ class Orchestrator:
                     "iv":             signal.iv,
                     "regime":         regime,
                     "spy_trend":      self._spy_ema200_trend,
+                    "current_price":  signal.price,
                 },
             )
         else:

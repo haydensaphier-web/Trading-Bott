@@ -101,26 +101,48 @@ def extract_context(state: ResearchState) -> dict:
     sigs = state.get("signals", {})
     direction = "bullish" if state["action"] == "buy_call" else "bearish"
 
-    rsi = sigs.get("tech_rsi")
-    iv  = sigs.get("options_iv_rank")
+    # Detect signal format: QuantSignal (new) vs multi-agent (legacy)
+    is_quant = "iv_rv_ratio" in sigs or "adx" in sigs
 
-    lines = [
-        f"Ticker: {state['ticker']} | Price: ${state['current_price']:.2f} | Regime: {state['regime']}",
-        f"Trade: {state['action']} | Conviction score: {state['bull_bear_score']:.4f}",
-        f"Technical: {sigs.get('tech_direction','?')} ({sigs.get('tech_confidence', 0):.0%})"
-        + (f" | RSI={rsi:.1f}" if isinstance(rsi, (int, float)) else ""),
-        f"Options: {sigs.get('options_strategy','?')}"
-        + (f" | IV rank={iv:.0f}" if isinstance(iv, (int, float)) else "")
-        + (f" | P/C ratio={sigs.get('options_pc_ratio','?')}"),
-        f"Sentiment: score={sigs.get('sentiment_score', 0):.2f} | {sigs.get('sentiment_summary', '')}",
-        f"LLM: {sigs.get('llm_bias','?')} ({sigs.get('llm_confidence', 0):.0%}) | "
-        f"pattern={sigs.get('llm_pattern','none')} | {sigs.get('llm_analysis', '')}",
-        f"Order flow: {sigs.get('flow_direction','?')} ({sigs.get('flow_confidence', 0):.0%})",
-    ]
+    if is_quant:
+        adx = sigs.get("adx")
+        iv_rv = sigs.get("iv_rv_ratio")
+        roc5 = sigs.get("roc_5d")
+        vol_ratio = sigs.get("volume_ratio")
+        iv = sigs.get("iv")
+        rv = sigs.get("rv")
+        ema200_pct = sigs.get("price_vs_ema200_pct")
+        spy_trend = sigs.get("spy_trend", "unknown")
+        lines = [
+            f"Ticker: {state['ticker']} | Price: ${state['current_price']:.2f} | Regime: {state['regime']} | SPY trend: {spy_trend}",
+            f"Trade: {state['action']} | Conviction score: {state['bull_bear_score']:.4f}",
+            f"Trend: ADX={adx:.1f} DI+={sigs.get('di_plus', '?')} DI-={sigs.get('di_minus', '?')}"
+            + (f" | EMA200 offset={ema200_pct:+.1f}%" if isinstance(ema200_pct, (int, float)) else ""),
+            f"Momentum: ROC5={roc5:+.2f}%" if isinstance(roc5, (int, float)) else "Momentum: ROC5=?",
+            f"Volume: {vol_ratio:.2f}x avg" if isinstance(vol_ratio, (int, float)) else "Volume: ?",
+            f"Vol edge: IV/RV={iv_rv:.3f}" if isinstance(iv_rv, (int, float)) else "Vol edge: IV/RV=unavailable",
+            f"IV={iv:.3f} RV={rv:.3f}" if isinstance(iv, (int, float)) and isinstance(rv, (int, float)) else "",
+        ]
+    else:
+        rsi = sigs.get("tech_rsi")
+        iv  = sigs.get("options_iv_rank")
+        lines = [
+            f"Ticker: {state['ticker']} | Price: ${state['current_price']:.2f} | Regime: {state['regime']}",
+            f"Trade: {state['action']} | Conviction score: {state['bull_bear_score']:.4f}",
+            f"Technical: {sigs.get('tech_direction','?')} ({sigs.get('tech_confidence', 0):.0%})"
+            + (f" | RSI={rsi:.1f}" if isinstance(rsi, (int, float)) else ""),
+            f"Options: {sigs.get('options_strategy','?')}"
+            + (f" | IV rank={iv:.0f}" if isinstance(iv, (int, float)) else "")
+            + (f" | P/C ratio={sigs.get('options_pc_ratio','?')}"),
+            f"Sentiment: score={sigs.get('sentiment_score', 0):.2f} | {sigs.get('sentiment_summary', '')}",
+            f"LLM: {sigs.get('llm_bias','?')} ({sigs.get('llm_confidence', 0):.0%}) | "
+            f"pattern={sigs.get('llm_pattern','none')} | {sigs.get('llm_analysis', '')}",
+            f"Order flow: {sigs.get('flow_direction','?')} ({sigs.get('flow_confidence', 0):.0%})",
+        ]
 
     return {
         "thesis_direction": direction,
-        "context_summary": "\n".join(lines),
+        "context_summary": "\n".join(l for l in lines if l),
     }
 
 
