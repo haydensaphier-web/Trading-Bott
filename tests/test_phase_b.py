@@ -52,3 +52,42 @@ def test_runner_produces_report_keys():
     assert "oos_win_rate" in report
     assert "oos_expectancy" in report
     assert "gate_pass_rate" in report
+
+
+def test_optimizer_proposal_format():
+    """Each proposal must have required keys and valid types."""
+    from backtester.optimizer import _make_proposal
+    proposal = _make_proposal(
+        param="adx_threshold",
+        current_value=25.0,
+        proposed_value=28.0,
+        current_win_rate=0.27,
+        proposed_win_rate=0.35,
+        n_oos_trades=45,
+    )
+    assert proposal["param"] == "adx_threshold"
+    assert proposal["current_value"] == 25.0
+    assert proposal["proposed_value"] == 28.0
+    assert proposal["oos_win_rate_delta"] == pytest.approx(0.08, abs=0.001)
+    assert proposal["n_oos_trades"] == 45
+    assert isinstance(proposal["significance"], bool)
+
+
+def test_optimizer_respects_bounds():
+    """Optimizer must not propose values outside THRESHOLD_BOUNDS."""
+    from backtester.optimizer import OPTIMIZER_BOUNDS
+    from performance.statistical_engine import THRESHOLD_BOUNDS
+    for param in OPTIMIZER_BOUNDS:
+        lo, hi, _ = OPTIMIZER_BOUNDS[param]
+        stat_lo, stat_hi = THRESHOLD_BOUNDS.get(param, (lo, hi))
+        assert lo >= stat_lo, f"{param} optimizer lower bound below stat engine floor"
+        assert hi <= stat_hi, f"{param} optimizer upper bound above stat engine ceiling"
+
+
+def test_optimizer_requires_min_trades(tmp_path):
+    """No proposals when OOS trade count is below minimum."""
+    from backtester.optimizer import BacktestOptimizer
+    report = {"total_oos_trades": 5, "oos_win_rate": 0.3, "tickers": []}
+    opt = BacktestOptimizer(backtest_report=report)
+    proposals = opt.run()
+    assert proposals == [], "Should return empty list when fewer than MIN_OOS_TRADES"
