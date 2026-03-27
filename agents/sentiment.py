@@ -18,6 +18,7 @@ Cost reduction: ~80% fewer Haiku calls (only triggered by actual red flags).
 """
 
 import json
+from utils.json_repair import repair_json
 from typing import Optional
 import anthropic
 from alpaca.data.historical import NewsClient
@@ -130,9 +131,9 @@ class SentimentAgent:
         result.red_flag = True
         result.red_flag_type = flag_type
 
-        # Hard block events always block the trade (earnings, FDA, M&A, bankruptcy)
-        if hard_matches:
-            result.blocks_trade = True
+        # For hard-block keywords, LLM already knows to be strict ("earnings tomorrow",
+        # "FDA decision", "merger vote"). Trust its blocks_trade judgment rather than
+        # forcing True — this prevents blocking on past earnings already reported.
 
         logger.info(
             f"[SentimentAgent] {ticker}: score={result.score:.2f} | "
@@ -168,15 +169,11 @@ class SentimentAgent:
         try:
             message = self._claude.messages.create(
                 model=config.CLAUDE_FAST_MODEL,
-                max_tokens=200,
+                max_tokens=350,
                 messages=[{"role": "user", "content": prompt}],
             )
             raw = message.content[0].text.strip()
-            if raw.startswith("```"):
-                raw = raw.split("```")[1]
-                if raw.startswith("json"):
-                    raw = raw[4:]
-            data = json.loads(raw)
+            data = repair_json(raw)
             return SentimentSignal(
                 ticker=ticker,
                 score=float(data.get("score", -0.5)),

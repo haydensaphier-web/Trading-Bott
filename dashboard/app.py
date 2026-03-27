@@ -1233,7 +1233,7 @@ def _render_live_stats(live: dict) -> str:
   <div class="stat-tile">
     <div class="stat-label">Open Positions</div>
     <div class="stat-big" style="color:{C['white']};">{opos}</div>
-    <div class="stat-sub">max 5 allowed</div>
+    <div class="stat-sub">buying power limited</div>
   </div>
 </div>"""
 
@@ -1242,10 +1242,115 @@ def _render_live_stats(live: dict) -> str:
 
 def _render_alert(a: dict) -> str:
     t = a.get("type", "")
-    if t == "scan_recap":  return _render_scan(a)
-    if t == "sl_tp_alert": return _render_sltp(a)
-    if t == "eod_recap":   return _render_eod(a)
+    if t == "premarket_brief": return _render_premarket(a)
+    if t == "scan_recap":      return _render_scan(a)
+    if t == "sl_tp_alert":     return _render_sltp(a)
+    if t == "eod_recap":       return _render_eod(a)
     return ""
+
+
+def _render_premarket(a: dict) -> str:
+    ts      = _fmt_ts(a.get("timestamp"))
+    regime  = a.get("regime", {})
+    sector  = a.get("sector", {})
+    ctx     = a.get("context", {})
+    dry     = a.get("dry_run", False)
+
+    reg_name  = regime.get("regime", "normal").upper()
+    reg_color = C["green"] if reg_name == "NORMAL" else C["orange"] if reg_name == "ELEVATED" else C["red"]
+    tone      = ctx.get("market_tone", "neutral")
+    tone_color = C["green"] if tone == "bull" else C["red"] if tone == "bear" else C["yellow"]
+    spy_chg   = ctx.get("spy_pm_change", 0.0)
+    spy_agg   = ctx.get("spy_bar_agg", 0.5)
+    spy_chg_color = C["green"] if spy_chg >= 0 else C["red"]
+
+    # ── Regime + sector strip ────────────────────────────────────────────────
+    sector_bias_color = C["green"] if "bull" in sector.get("bias","").lower() else C["red"] if "bear" in sector.get("bias","").lower() else C["yellow"]
+    strip = f"""<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:8px;margin-bottom:14px;">
+  <div class="stat-box"><div class="stat-val" style="font-size:16px;color:{reg_color};">{reg_name}</div><div class="stat-lbl">REGIME</div></div>
+  <div class="stat-box"><div class="stat-val" style="font-size:16px;color:{tone_color};">{tone.upper()}</div><div class="stat-lbl">MARKET TONE</div></div>
+  <div class="stat-box"><div class="stat-val" style="font-size:16px;color:{spy_chg_color};">{spy_chg:+.2%}</div><div class="stat-lbl">SPY OVERNIGHT</div></div>
+  <div class="stat-box"><div class="stat-val" style="font-size:16px;color:{C['accent']};">{spy_agg:.2f}</div><div class="stat-lbl">SPY BAR AGG</div></div>
+  <div class="stat-box"><div class="stat-val" style="font-size:14px;color:{sector_bias_color};">{sector.get('sector','—')}</div><div class="stat-lbl">SECTOR · {sector.get('n_tickers',0)} TICKERS</div></div>
+</div>"""
+
+    # ── Sector heatmap ───────────────────────────────────────────────────────
+    sector_changes = ctx.get("sector_changes", {})
+    ORDER = ["XLK", "XLF", "XLE", "XLC", "XLV", "XLI", "XLY", "XLB", "XLRE", "XLU"]
+    heat_cells = ""
+    for etf in ORDER:
+        chg = sector_changes.get(etf)
+        if chg is None:
+            continue
+        fc = C["green"] if chg > 0.003 else C["red"] if chg < -0.003 else C["yellow"]
+        heat_cells += f"""<div style="text-align:center;padding:8px 6px;background:{C['bg']};border-radius:8px;">
+  <div style="font-size:11px;font-weight:800;color:{C['white']};font-family:monospace;">{etf}</div>
+  <div style="font-size:13px;font-weight:700;color:{fc};margin-top:2px;">{chg:+.2%}</div>
+</div>"""
+
+    sector_html = ""
+    if heat_cells:
+        sector_html = f"""<div style="margin-bottom:12px;">
+  <div style="font-size:10px;font-weight:700;letter-spacing:0.8px;color:{C['muted']};margin-bottom:8px;">SECTOR ROTATION (YESTERDAY CLOSE)</div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(72px,1fr));gap:6px;">{heat_cells}</div>
+</div>"""
+
+    # ── Ticker gaps table (top movers) ───────────────────────────────────────
+    gaps       = ctx.get("ticker_gaps", {})
+    bar_aggs   = ctx.get("ticker_bar_agg", {})
+    vol_ratios = ctx.get("ticker_pm_vol", {})
+    # Sort by abs gap, show top 8
+    sorted_gaps = sorted(gaps.items(), key=lambda x: abs(x[1]), reverse=True)[:8]
+    rows = ""
+    for tk, gap in sorted_gaps:
+        gc   = C["green"] if gap > 0 else C["red"]
+        agg  = bar_aggs.get(tk, 0.5)
+        volr = vol_ratios.get(tk)
+        vol_str = f"{volr:.1f}x" if volr else "—"
+        agg_color = C["green"] if agg > 0.6 else C["red"] if agg < 0.4 else C["yellow"]
+        rows += f"""<tr style="border-bottom:1px solid {C['border']}60;">
+  <td style="padding:6px 10px;font-family:monospace;font-size:12px;font-weight:700;color:{C['white']};">{tk}</td>
+  <td style="padding:6px 10px;font-size:12px;font-weight:700;color:{gc};">{gap:+.2%}</td>
+  <td style="padding:6px 10px;font-size:12px;color:{agg_color};">{agg:.2f}</td>
+  <td style="padding:6px 10px;font-size:11px;color:{C['muted']};">{vol_str}</td>
+</tr>"""
+    ticker_html = ""
+    if rows:
+        ticker_html = f"""<div>
+  <div style="font-size:10px;font-weight:700;letter-spacing:0.8px;color:{C['muted']};margin-bottom:8px;">TOP OVERNIGHT MOVERS</div>
+  <table width="100%" cellpadding="0" cellspacing="0" style="background:{C['bg']};border-radius:8px;overflow:hidden;">
+    <tr style="border-bottom:1px solid {C['border']};">
+      <th style="padding:5px 10px;font-size:9px;font-weight:700;letter-spacing:0.5px;color:{C['muted']};text-align:left;">TICKER</th>
+      <th style="padding:5px 10px;font-size:9px;color:{C['muted']};text-align:left;">GAP</th>
+      <th style="padding:5px 10px;font-size:9px;color:{C['muted']};text-align:left;">BAR AGG</th>
+      <th style="padding:5px 10px;font-size:9px;color:{C['muted']};text-align:left;">VOL RATIO</th>
+    </tr>
+    {rows}
+  </table>
+</div>"""
+
+    # ── Regime reason ────────────────────────────────────────────────────────
+    reason_html = ""
+    if regime.get("reason"):
+        reason_html = f"""<div style="margin-top:12px;padding:10px 14px;background:{C['bg']};border-radius:8px;
+  font-size:11px;color:{C['muted']};line-height:1.6;">{regime['reason']}</div>"""
+
+    return f"""<div class="card">
+<div class="card-hdr">
+  <div>
+    <div class="card-type">🌅 PRE-MARKET BRIEF</div>
+    <div class="card-title">Overnight Context &nbsp;<span style="color:{tone_color};font-size:13px;">{tone.upper()}</span></div>
+  </div>
+  <div style="text-align:right;">
+    <span class="badge" style="color:{reg_color};border-color:{reg_color};background:{reg_color}22;">{reg_name}</span>
+    <div class="ts" style="margin-top:6px;">{ts}</div>
+  </div>
+</div>
+{strip}
+{sector_html}
+{ticker_html}
+{reason_html}
+</div>"""
 
 
 def _render_scan(a: dict) -> str:

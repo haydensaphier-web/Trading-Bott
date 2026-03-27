@@ -36,6 +36,7 @@ class AlpacaClient:
         symbol: str,
         qty: int,
         side: str,
+        limit_price: float | None = None,
         order_type: str = "market",
         time_in_force: str = "day",
     ):
@@ -45,14 +46,25 @@ class AlpacaClient:
         side_enum = OrderSide.BUY if side.lower() == "buy" else OrderSide.SELL
         tif_enum = TimeInForce.DAY if time_in_force == "day" else TimeInForce.GTC
 
-        request = MarketOrderRequest(
-            symbol=symbol,
-            qty=qty,
-            side=side_enum,
-            time_in_force=tif_enum,
-        )
-        order = self._client.submit_order(request)
-        logger.info(f"Order placed: {symbol} {side} {qty} @ market | id={order.id}")
+        if limit_price is not None:
+            request = LimitOrderRequest(
+                symbol=symbol,
+                qty=qty,
+                side=side_enum,
+                limit_price=round(limit_price, 2),
+                time_in_force=tif_enum,
+            )
+            order = self._client.submit_order(request)
+            logger.info(f"Order placed: {symbol} {side} {qty} @ limit ${limit_price:.2f} | id={order.id}")
+        else:
+            request = MarketOrderRequest(
+                symbol=symbol,
+                qty=qty,
+                side=side_enum,
+                time_in_force=tif_enum,
+            )
+            order = self._client.submit_order(request)
+            logger.info(f"Order placed: {symbol} {side} {qty} @ market | id={order.id}")
         return order
 
     def close_position(self, symbol: str):

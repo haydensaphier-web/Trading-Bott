@@ -15,23 +15,21 @@ Signals computed:
        Delta-weighted OI skew. Positive = market positioned net-long (bullish).
        More informative than raw P/C ratio (corrects for delta differences).
 
-  3. Options Premium Flow Imbalance
-       Dollar value flowing into calls vs puts today (using daily-bar volume).
-       Reveals actual money direction vs stale OI-based P/C ratios.
-       flow_imbalance ∈ [-1, +1]: +1 = 100% call-flow, -1 = 100% put-flow.
-
-  4. Intraday Bar Aggression
+  3. Intraday Bar Aggression
        Where did price close relative to the day's range?
        Exponentially-weighted over last 5 days. Score 0–1 (1 = pure buying).
        Proxy for institutional order flow on the stock itself.
 
-  5. Composite direction/confidence
-       Votes from all 4 sub-signals → direction + confidence.
+  4. Composite direction/confidence
+       Votes from all 3 sub-signals → direction + confidence.
 
 Regime integration:
-  normal  → flow imbalance threshold ±0.15 (loose)
+  normal   → signal threshold ±0.15 (loose)
   elevated → threshold ±0.25 (require stronger conviction)
-  crisis  → threshold ±0.30 for calls, ±0.10 for puts (only bearish flow counts)
+  crisis   → threshold ±0.30 for calls (only overwhelming signals count)
+
+Note: Premium flow (volume-based) is not used — Alpaca OptionsSnapshot does not
+expose daily_bar volume data reliably.
 
 Usage:
   signal = OrderFlowAgent().run(ticker, chain, current_price, ohlcv, regime)
@@ -137,23 +135,18 @@ class OrderFlowAgent:
         # ── 2. Net Delta OI (DEX) ─────────────────────────────────────────────
         net_dex, dex_dir = self._compute_dex(calls, puts)
 
-        # ── 3. Premium Flow Imbalance ─────────────────────────────────────────
-        call_flow, put_flow, flow_imbalance, flow_available = self._compute_premium_flow(
-            calls, puts
-        )
-
-        # ── 4. Bar Aggression ─────────────────────────────────────────────────
+        # ── 3. Bar Aggression ─────────────────────────────────────────────────
         bar_aggression = self._compute_bar_aggression(ohlcv)
 
-        # ── 5. Regime-adjusted threshold check ───────────────────────────────
+        # ── 4. Regime-adjusted threshold + regime_threshold_met ──────────────
+        # Premium flow is permanently disabled (no reliable volume data from Alpaca).
+        # regime_threshold_met is now determined by GEX + DEX + bar_aggression strength.
+        flow_available = False
+        flow_imbalance = None
         threshold = _FLOW_THRESHOLD.get(regime, 0.15)
-        regime_threshold_met = (
-            flow_available and flow_imbalance is not None
-            and abs(flow_imbalance) >= threshold
-        )
 
-        # ── 6. Composite signal synthesis ─────────────────────────────────────
-        direction, confidence, reasoning = self._synthesize(
+        # ── 5. Composite signal synthesis ─────────────────────────────────────
+        direction, confidence, reasoning, regime_threshold_met = self._synthesize(
             ticker=ticker,
             current_price=current_price,
             gex_total=gex_total,
@@ -161,21 +154,15 @@ class OrderFlowAgent:
             gex_regime=gex_regime,
             net_dex=net_dex,
             dex_dir=dex_dir,
-            flow_imbalance=flow_imbalance,
-            flow_available=flow_available,
             bar_aggression=bar_aggression,
             regime=regime,
-            threshold=threshold,
-            regime_threshold_met=regime_threshold_met,
         )
 
         logger.info(
             f"[OrderFlow] {ticker}: {direction}({confidence:.0%}) | "
             f"GEX={gex_total:.0f}({gex_regime}) | "
             f"DEX={net_dex:.0f}({dex_dir}) | "
-            f"flow={flow_imbalance:.2f}" if flow_imbalance is not None else
-            f"[OrderFlow] {ticker}: {direction}({confidence:.0%}) | "
-            f"GEX={gex_total}({gex_regime}) | flow=N/A"
+            f"bar_agg={bar_aggression:.2f} | regime_ok={regime_threshold_met}"
         )
 
         return OrderFlowSignal(
@@ -187,10 +174,10 @@ class OrderFlowAgent:
             gex_regime=gex_regime,
             net_delta_oi=round(net_dex, 0) if net_dex is not None else None,
             dex_directional=dex_dir,
-            call_premium_flow=round(call_flow / 1000, 1) if call_flow else None,
-            put_premium_flow=round(put_flow / 1000, 1) if put_flow else None,
-            flow_imbalance=round(flow_imbalance, 4) if flow_imbalance is not None else None,
-            flow_available=flow_available,
+            call_premium_flow=None,
+            put_premium_flow=None,
+            flow_imbalance=None,
+            flow_available=False,
             bar_aggression=round(bar_aggression, 4),
             regime=regime,
             regime_threshold_met=regime_threshold_met,
@@ -326,7 +313,7 @@ class OrderFlowAgent:
 
         return net_dex, dex_dir
 
-    # ── Premium Flow ──────────────────────────────────────────────────────────
+    # ── Premium Flow (disabled) ───────────────────────────────────────────────
 
     @staticmethod
     def _compute_premium_flow(
@@ -334,38 +321,10 @@ class OrderFlowAgent:
         puts: pd.DataFrame,
     ) -> tuple[float, float, Optional[float], bool]:
         """
-        Dollar-value premium flow: calls vs puts today.
-
-        Uses daily_bar volume (today's option volume) × midpoint price.
-        This is the key distinction from OI-based P/C: OI reflects cumulative
-        historical positioning; flow reflects TODAY's money direction.
-
-        High call flow on a bullish day = smart money betting up.
-        High put flow on a bearish day = smart money hedging down.
+        Permanently disabled — Alpaca OptionsSnapshot does not expose daily_bar
+        volume data reliably, so volume is always 0.  Returns a no-op result.
         """
-        has_volume = (
-            "volume" in calls.columns
-            and calls["volume"].sum() > 0
-        )
-
-        if not has_volume:
-            return 0.0, 0.0, None, False
-
-        call_mid = (calls["bid"].fillna(0) + calls["ask"].fillna(0)) / 2
-        put_mid  = (puts["bid"].fillna(0)  + puts["ask"].fillna(0))  / 2
-
-        call_vol = calls.get("volume", pd.Series(0, index=calls.index)).fillna(0)
-        put_vol  = puts.get("volume",  pd.Series(0, index=puts.index)).fillna(0)
-
-        call_flow = float((call_vol * call_mid * 100).sum())
-        put_flow  = float((put_vol  * put_mid  * 100).sum())
-        total     = call_flow + put_flow
-
-        if total < 1000:  # less than $1k total — not meaningful
-            return call_flow, put_flow, None, False
-
-        imbalance = (call_flow - put_flow) / total  # -1 to +1
-        return call_flow, put_flow, imbalance, True
+        return 0.0, 0.0, None, False
 
     # ── Bar Aggression ────────────────────────────────────────────────────────
 
@@ -416,82 +375,66 @@ class OrderFlowAgent:
         gex_regime: str,
         net_dex: float,
         dex_dir: str,
-        flow_imbalance: Optional[float],
-        flow_available: bool,
         bar_aggression: float,
         regime: str,
-        threshold: float,
-        regime_threshold_met: bool,
-    ) -> tuple[str, float, str]:
+    ) -> tuple[str, float, str, bool]:
         """
         Aggregate sub-signals into direction + confidence using a vote system.
 
         Vote weights (total possible = 10.0 bull or 10.0 bear):
-          Premium flow      : ±4.0 (most reliable, real $$ direction)
-          Bar aggression    : ±2.0 (underlying stock pressure)
-          DEX direction     : ±2.0 (structural delta positioning)
-          GEX regime        : ±1.5 (amplification environment context)
-          GEX flip proximity: ±0.5 (local support/resistance)
+          GEX regime        : ±3.5 (amplification environment — largest structural signal)
+          DEX direction     : ±3.5 (structural delta positioning)
+          Bar aggression    : ±3.0 (underlying stock order flow pressure)
+          GEX flip proximity: ±0.5 (local support/resistance — bonus/penalty)
 
-        Crisis regime: call votes capped at 3.0 (selling environment, don't fight tape)
+        Premium flow (volume-based) is permanently disabled — Alpaca does not
+        expose reliable daily_bar volume on OptionsSnapshot.
+
+        regime_threshold_met: True when net confidence is strong enough for
+        the current regime. Thresholds (fraction of max_votes):
+          normal   → 0.30 (need 30% of 10 pts = 3.0 net)
+          elevated → 0.45 (need 45% = 4.5 net — stronger conviction required)
+          crisis   → 0.55 (need 55% = 5.5 net — only clear signals count)
+
+        Crisis regime: call votes capped at 3.0 (selling environment).
         """
         bull_votes = 0.0
         bear_votes = 0.0
         notes      = []
 
-        # ── Flow imbalance (most important: 4.0 pts) ───────────────────────
-        if flow_available and flow_imbalance is not None:
-            if regime_threshold_met:
-                if flow_imbalance > 0:
-                    bull_votes += 4.0
-                    notes.append(f"Call flow dominant ({flow_imbalance:+.2f})")
-                else:
-                    bear_votes += 4.0
-                    notes.append(f"Put flow dominant ({flow_imbalance:+.2f})")
-            else:
-                scaled = abs(flow_imbalance) / threshold * 2.0  # partial credit
-                if flow_imbalance > 0:
-                    bull_votes += scaled
-                    notes.append(f"Mild call flow ({flow_imbalance:+.2f}, below threshold {threshold:.2f})")
-                else:
-                    bear_votes += scaled
-                    notes.append(f"Mild put flow ({flow_imbalance:+.2f}, below threshold {threshold:.2f})")
-        else:
-            notes.append("Volume data unavailable — flow signal absent")
-
-        # ── Bar aggression (2.0 pts) ────────────────────────────────────────
+        # ── Bar aggression (3.0 pts) ────────────────────────────────────────
         if bar_aggression > 0.70:
-            bull_votes += 2.0
+            bull_votes += 3.0
             notes.append(f"Strong buy aggression (bar location {bar_aggression:.2f})")
         elif bar_aggression > 0.60:
-            bull_votes += 1.0
+            bull_votes += 1.5
             notes.append(f"Mild buy aggression (bar location {bar_aggression:.2f})")
         elif bar_aggression < 0.30:
-            bear_votes += 2.0
+            bear_votes += 3.0
             notes.append(f"Strong sell aggression (bar location {bar_aggression:.2f})")
         elif bar_aggression < 0.40:
-            bear_votes += 1.0
+            bear_votes += 1.5
             notes.append(f"Mild sell aggression (bar location {bar_aggression:.2f})")
         else:
             notes.append(f"Neutral bar aggression ({bar_aggression:.2f})")
 
-        # ── DEX direction (2.0 pts) ─────────────────────────────────────────
+        # ── DEX direction (3.5 pts) ─────────────────────────────────────────
         if dex_dir == "bull":
-            bull_votes += 2.0
+            bull_votes += 3.5
             notes.append(f"Net bullish delta positioning (DEX={net_dex:.0f})")
         elif dex_dir == "bear":
-            bear_votes += 2.0
+            bear_votes += 3.5
             notes.append(f"Net bearish delta positioning (DEX={net_dex:.0f})")
 
-        # ── GEX regime (1.5 pts) ───────────────────────────────────────────
+        # ── GEX regime (3.5 pts) ───────────────────────────────────────────
         # Negative GEX = dealers short gamma = moves amplified = GOOD for buyers
         # Positive GEX = dealers long gamma = moves dampened = BAD for buyers
         if gex_regime == "negative":
             # Amplification helps whichever direction is winning
-            if bull_votes > bear_votes:
-                bull_votes += 1.5
+            if bull_votes >= bear_votes:
+                bull_votes += 3.5
             else:
-                bear_votes += 1.5
+                bear_votes += 3.5
             notes.append(f"Negative GEX ({gex_total:.0f}) — moves amplified, favors directional buyers")
         elif gex_regime == "positive":
             # Dampening hurts option buyers regardless of direction
@@ -499,6 +442,8 @@ class OrderFlowAgent:
             bull_votes *= 0.85
             bear_votes *= 0.85
             notes.append(f"Positive GEX ({gex_total:.0f}) — moves dampened, reduces option buyer edge")
+        else:
+            notes.append(f"Neutral GEX ({gex_total:.0f})")
 
         # ── GEX flip proximity (0.5 pts) ────────────────────────────────────
         if gex_flip is not None:
@@ -533,8 +478,18 @@ class OrderFlowAgent:
             direction  = "bear"
             confidence = min(bear_votes / max_votes, 1.0)
 
+        # ── regime_threshold_met ────────────────────────────────────────────
+        # Proportional thresholds scaled so 3 signals can clear them on strong setups.
+        _regime_net_threshold = {
+            "normal":   3.0,   # 30% of 10 — reachable with 2 aligned signals
+            "elevated": 4.5,   # 45% of 10 — requires all 3 signals aligned or 2 strong
+            "crisis":   5.5,   # 55% of 10 — only clear, overwhelming setups
+        }
+        net_threshold = _regime_net_threshold.get(regime, 3.0)
+        regime_threshold_met = abs(net_votes) >= net_threshold and direction != "neutral"
+
         reasoning = (
             f"OrderFlow {direction.upper()} ({confidence:.0%}) | "
             + " | ".join(notes)
         )
-        return direction, confidence, reasoning
+        return direction, confidence, reasoning, regime_threshold_met

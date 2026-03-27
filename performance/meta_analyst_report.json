@@ -1,0 +1,14 @@
+{
+  "grade": "F",
+  "verdict": "The bot is in acute failure mode with 0% win rate over the last 20 trades across both calls and puts. This suggests systematic gate miscalibration rather than isolated bad luck\u2014the strategy is generating signals that do not predict profitable direction on either side.",
+  "top_issues": [
+    "IV/RV threshold of 1.2 may be too permissive; bot is entering positions in regimes where implied vol does not justify premium decay",
+    "ADX threshold of 25.0 is too strict for short-term options; missing mean-reversion setups in choppy/low-trend environments where options decay fastest",
+    "ROC momentum gate (0.0) is essentially disabled; no directional filter is being applied, so bot trades noise indiscriminately",
+    "Insufficient sample size (52 trades) masks which gate is the primary culprit\u2014need trade-level breakdowns by entry gate"
+  ],
+  "hypothesis": "Lower ADX threshold from 25.0 to 15.0 and require ROC > 0.5% (or < -0.5%) to enforce directional conviction. Test this on 30 paper trades before live deployment. The current setup may be entering trending reversals where momentum is exhausted.",
+  "regime_note": "Late March volatility (VIX likely 12\u201316) typically favors theta decay but punishes directional guesses; ensure gate combo rewards vol crush, not direction picking.",
+  "catalyst_warning": "FOMC rate decision expected late March/early April 2026\u2014positions held through volatility spikes will face whipsaw risk. Close or hedge any overnight positions before then.",
+  "generated_at": "2026-03-26"
+}

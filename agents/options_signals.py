@@ -21,6 +21,7 @@ from typing import Literal, Optional
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
+from data.market_data import yang_zhang_rv
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -51,6 +52,10 @@ class OptionsSignal(BaseModel):
     theta: Optional[float] = None
     vega: Optional[float] = None
     iv_skew: Optional[float] = None   # put ATM IV - call ATM IV (positive = put skew = bearish)
+    iv_cheap: bool = False  # VRP ratio < 1.0 — options cheap vs realized vol (favorable for buying)
+    iv_rich: bool = False   # VRP ratio > 1.50 — options very expensive vs realized vol (headwind for buyers)
+    vrp_ratio: Optional[float] = None   # IV / Yang-Zhang RV (Volatility Risk Premium ratio)
+    vrp_signal: str = "neutral"         # "cheap" (<1.0) | "neutral" (1.0–1.3) | "expensive" (1.3–1.5) | "very_expensive" (>1.5)
     reasoning: str = ""
 
 
@@ -88,6 +93,20 @@ class OptionsSignalsAgent:
         # IV/HV ratio: how much premium the market is charging over realized vol
         iv_hv_ratio = round(current_iv / hv, 2) if (current_iv and hv and hv > 0) else None
 
+        # VRP ratio: IV / Yang-Zhang RV — same denominator since hv is now YZ-based
+        vrp_ratio = iv_hv_ratio  # already IV/RV with YZ estimator
+        if vrp_ratio is not None:
+            if vrp_ratio >= 1.5:
+                vrp_signal = "very_expensive"
+            elif vrp_ratio >= 1.3:
+                vrp_signal = "expensive"
+            elif vrp_ratio >= 1.0:
+                vrp_signal = "neutral"
+            else:
+                vrp_signal = "cheap"
+        else:
+            vrp_signal = "neutral"
+
         iv_skew  = self._compute_iv_skew(calls, puts, current_price)
         pc_ratio = self._compute_pc_ratio(calls, puts)
         max_pain = self._compute_max_pain(chain, current_price)
@@ -118,6 +137,10 @@ class OptionsSignalsAgent:
             )
             reasoning += f" | IV skew: {skew_label}"
 
+        # IV cheapness/richness flags — buyer perspective (IV vs Yang-Zhang RV)
+        iv_cheap = (iv_hv_ratio < 1.00) if iv_hv_ratio is not None else False
+        iv_rich  = (iv_hv_ratio > 1.50) if iv_hv_ratio is not None else False
+
         signal = OptionsSignal(
             ticker=ticker,
             strategy=strategy,
@@ -134,11 +157,15 @@ class OptionsSignalsAgent:
             theta=best_theta,
             vega=best_vega,
             iv_skew=iv_skew,
+            iv_cheap=iv_cheap,
+            iv_rich=iv_rich,
+            vrp_ratio=vrp_ratio,
+            vrp_signal=vrp_signal,
             reasoning=reasoning,
         )
         iv_label = f"IV={current_iv:.0%}" if current_iv else "IV=N/A"
-        hv_label = f"HV={hv:.0%}" if hv else "HV=N/A"
-        ratio_label = f"IV/HV={iv_hv_ratio:.2f}" if iv_hv_ratio else "IV/HV=N/A"
+        hv_label = f"RV={hv:.0%}" if hv else "RV=N/A"
+        ratio_label = f"IV/RV={iv_hv_ratio:.2f}(vrp={vrp_signal})" if iv_hv_ratio else "IV/RV=N/A"
         logger.info(
             f"[OptionsSignalsAgent] {ticker}: {strategy} | IV rank={iv_rank:.1f} | "
             f"{iv_label} | {hv_label} | {ratio_label} | "
@@ -152,27 +179,40 @@ class OptionsSignalsAgent:
     @staticmethod
     def _compute_historical_vol(ohlcv: pd.DataFrame, window: int = 20) -> Optional[float]:
         """
-        Compute annualized realized (historical) volatility from daily close prices.
-        Uses close-to-close log returns over `window` trading days.
-        This is the stock's OWN volatility baseline — IV rank is relative to this.
+        Compute annualized realized volatility using Yang-Zhang estimator (preferred).
+        Yang-Zhang is 14× more efficient than close-to-close — uses O/H/L/C.
+        Falls back to close-to-close if open/high/low columns are unavailable.
         """
-        if ohlcv is None or len(ohlcv) < window + 1:
+        if ohlcv is None or len(ohlcv) < window + 2:
             return None
+        # Yang-Zhang path (preferred — uses full OHLC)
+        required = {"open", "high", "low", "close"}
+        if required.issubset(ohlcv.columns):
+            yz_series = yang_zhang_rv(
+                ohlcv["open"], ohlcv["high"], ohlcv["low"], ohlcv["close"],
+                window=window,
+            )
+            latest = float(yz_series.iloc[-1])
+            return latest if latest > 0 else None
+        # Fallback: close-to-close
         closes = ohlcv["close"].dropna()
         if len(closes) < window + 1:
             return None
         log_returns = np.log(closes / closes.shift(1)).dropna()
         if len(log_returns) < window:
             return None
-        # Annualize: daily std * sqrt(252)
         hv = float(log_returns.tail(window).std() * np.sqrt(252))
         return hv if hv > 0 else None
 
     @staticmethod
     def _get_atm_iv(chain: pd.DataFrame, calls: pd.DataFrame, current_price: float) -> Optional[float]:
         """Extract current ATM implied volatility from the options chain."""
-        # ATM calls within 3% of current price
-        atm_calls = calls[abs(calls["strike"] - current_price) < current_price * 0.03]
+        # ATM selection: nearest 2 strikes by distance to current price
+        strike_dist = (calls["strike"] - current_price).abs()
+        atm_calls = calls[strike_dist <= strike_dist.nsmallest(2).max()]
+        if atm_calls.empty:
+            # Ultimate fallback: single nearest strike
+            atm_calls = calls.iloc[[strike_dist.idxmin()]]
         atm_iv = atm_calls["iv"].dropna()
         if not atm_iv.empty:
             return float(atm_iv.mean())
@@ -201,10 +241,13 @@ class OptionsSignalsAgent:
         """
         if current_iv is not None and hv is not None and hv > 0:
             ratio = current_iv / hv
-            # Map ratio 0.6–2.5 to rank 0–100
-            # Linear: rank = (ratio - 0.6) / 1.9 * 100
-            rank = (ratio - 0.6) / 1.9 * 100
-            return min(100.0, max(0.0, rank))
+            # Clamp ratio to [0.6, 2.5] BEFORE applying the formula so that
+            # ratios outside the range still land on 0 or 100 respectively,
+            # while ratios inside the range retain full granularity.
+            ratio_clamped = min(2.5, max(0.6, ratio))
+            rank = (ratio_clamped - 0.6) / 1.9 * 100
+            # rank is now naturally in [0, 100], no clamping needed
+            return round(rank, 1)
 
         # Fallback: absolute IV proxy (wide range for diverse stock types)
         if current_iv is not None:
@@ -223,9 +266,25 @@ class OptionsSignalsAgent:
         Positive (put IV > call IV) = bearish market lean (fear-driven).
         Negative (call IV > put IV) = bullish/greedy lean (call demand).
         """
-        atm_band = current_price * 0.03
-        atm_calls = calls[abs(calls["strike"] - current_price) < atm_band]["iv"].dropna()
-        atm_puts  = puts[abs(puts["strike"] - current_price) < atm_band]["iv"].dropna()
+        # ATM selection: nearest 2 strikes by distance to current price
+        call_dist = (calls["strike"] - current_price).abs()
+        if not calls.empty:
+            atm_calls_df = calls[call_dist <= call_dist.nsmallest(2).max()]
+            if atm_calls_df.empty:
+                atm_calls_df = calls.iloc[[call_dist.idxmin()]]
+        else:
+            atm_calls_df = calls
+        atm_calls = atm_calls_df["iv"].dropna()
+
+        put_dist = (puts["strike"] - current_price).abs()
+        if not puts.empty:
+            atm_puts_df = puts[put_dist <= put_dist.nsmallest(2).max()]
+            if atm_puts_df.empty:
+                atm_puts_df = puts.iloc[[put_dist.idxmin()]]
+        else:
+            atm_puts_df = puts
+        atm_puts = atm_puts_df["iv"].dropna()
+
         if atm_calls.empty or atm_puts.empty:
             return None
         return round(float(atm_puts.mean() - atm_calls.mean()), 4)
