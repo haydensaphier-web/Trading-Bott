@@ -253,6 +253,24 @@ def _atm_iv(chain: pd.DataFrame, current_price: float, direction: str = "call") 
 
 # ── Signal Stack helpers ──────────────────────────────────────────────────────
 
+def _vix_term_structure_score_delta(
+    direction: str, term_structure: str, vix9d_ratio: float
+) -> int:
+    """
+    Gate D score modifier for VIX term structure.
+
+    Backwardation (VIX > VIX3M): fear spike — buying call premium is expensive
+    and the spike tends to mean-revert. Penalise call entries.
+    Contango / unknown: neutral.
+
+    Put entries during backwardation: do NOT penalise — fear spike is directionally
+    aligned with a bearish position.
+    """
+    if term_structure == "backwardation" and direction == "buy_call":
+        return -2
+    return 0
+
+
 def _rsi_series(close: pd.Series, period: int = 14) -> pd.Series:
     """RSI using Wilder's EMA smoothing."""
     delta = close.diff()
@@ -545,6 +563,7 @@ class QuantSignalAgent:
         intraday_bars: Optional[pd.DataFrame] = None,     # today's 5-min bars for ORB
         days_to_earnings: Optional[int] = None,           # days until next earnings
         breadth_weak: bool = False,                        # distribution day from regime
+        regime_obj=None,                                   # C1: MarketRegime instance
     ) -> QuantSignal:
         """
         Run all three gates and return a QuantSignal.
@@ -886,6 +905,15 @@ class QuantSignalAgent:
             hv_low_v = hv_rank_v is not None and hv_rank_v < 30
             if hv_low_v:
                 score += 2
+
+            # C1: VIX term structure penalty (flag-gated)
+            if rp.get("feature_flags", {}).get("vix_term_structure_score", False):
+                ts_delta = _vix_term_structure_score_delta(
+                    direction=direction,
+                    term_structure=getattr(regime_obj, "term_structure", "unknown"),
+                    vix9d_ratio=getattr(regime_obj, "vix9d_ratio", 0.0),
+                )
+                score += ts_delta
 
             # Apply score gate
             if score >= min_score:

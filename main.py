@@ -450,6 +450,7 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False):
         spy_ema200_trend=regime.spy_ema200_trend,
         sector_label=sector.sector,
         breadth_weak=regime.breadth_weak,
+        regime_obj=regime,
     )
     execution_agent = ExecutionAgent()
     alerts_agent = AlertsAgent()
@@ -470,6 +471,7 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False):
         dry_run=True,
         regime=regime.regime,
         size_multiplier=1.0,   # sizing applied below (combined_size_mult)
+        regime_obj=regime,
     )
     watchlist_decisions = scan_result.decisions
 

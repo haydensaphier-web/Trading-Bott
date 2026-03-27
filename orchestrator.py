@@ -79,6 +79,7 @@ class Orchestrator:
         spy_ema200_trend: str = "unknown",
         sector_label: str | None = None,
         breadth_weak: bool = False,
+        regime_obj=None,
     ):
         self._market_data = MarketDataClient()
         self._options_chain = OptionsChainClient()
@@ -88,6 +89,7 @@ class Orchestrator:
         self._spy_ema200_trend = spy_ema200_trend
         self._sector_label = sector_label
         self._breadth_weak = breadth_weak
+        self._regime_obj = regime_obj
         self._cache: dict = {}             # instance-level — clears each scan
         self._etf_cache: dict = {}         # sector ETF OHLCV, refreshed each scan
         self._earnings_cache: dict = {}    # ticker → days_to_earnings, refreshed daily
@@ -159,6 +161,7 @@ class Orchestrator:
             intraday_bars=intraday,
             days_to_earnings=days_to_earn,
             breadth_weak=self._breadth_weak,
+            regime_obj=self._regime_obj,
         )
 
         # Store full QuantSignal for A3 — trade record enrichment
@@ -223,6 +226,7 @@ class Orchestrator:
         size_multiplier: float = 1.0,
         opening_scan: bool = False,
         scan_time: str = "",
+        regime_obj=None,
     ) -> ScanResult:
         """
         Run full quant scan over a list of tickers.
@@ -230,6 +234,8 @@ class Orchestrator:
         """
         result = ScanResult()
         result.scan_time = scan_time
+        if regime_obj is not None:
+            self._regime_obj = regime_obj
 
         logger.info(
             f"[Orchestrator] Scan start | {len(tickers)} tickers | "
