@@ -70,6 +70,83 @@ MACRO_EVENTS: dict[date, str] = {
 }
 
 
+import json as _json
+import os as _os
+from datetime import date as _date
+
+_EARNINGS_CACHE_PATH = _os.path.join(
+    _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))),
+    "performance", "earnings_cache.json",
+)
+_IV_EXPANSION_MIN_DAYS = 8
+_IV_EXPANSION_MAX_DAYS = 14
+_EARNINGS_HARD_BLOCK_DAYS = 4
+
+
+def is_iv_expansion_window(days_to_earnings) -> bool:
+    """True if 8-14 days to earnings — IV run-up window for aligned positions."""
+    if days_to_earnings is None:
+        return False
+    return _IV_EXPANSION_MIN_DAYS <= int(days_to_earnings) <= _IV_EXPANSION_MAX_DAYS
+
+
+def is_earnings_hard_block(days_to_earnings) -> bool:
+    """True if ≤4 days to earnings — hard block on all entries."""
+    if days_to_earnings is None:
+        return False
+    return int(days_to_earnings) <= _EARNINGS_HARD_BLOCK_DAYS
+
+
+class EarningsCache:
+    """
+    Daily cache of days-to-earnings per ticker.
+    Loads from performance/earnings_cache.json; refreshes once per day.
+
+    Primary source: yfinance calendar (existing orchestrator logic).
+    The cache stores confirmed dates so the orchestrator's yfinance call
+    can be replaced with a simple dict lookup.
+    """
+
+    def __init__(self):
+        self._data: dict = {}
+        self._date: str = ""
+        self._load()
+
+    def get(self, ticker: str):
+        """Return days to next earnings for ticker, or None if unknown."""
+        today = _date.today().isoformat()
+        if self._date != today:
+            self._load()
+        return self._data.get(ticker)
+
+    def update(self, ticker_days: dict) -> None:
+        """Merge new earnings dates and save cache."""
+        self._data.update(ticker_days)
+        self._date = _date.today().isoformat()
+        self._save()
+
+    def _load(self) -> None:
+        today = _date.today().isoformat()
+        try:
+            with open(_EARNINGS_CACHE_PATH) as f:
+                saved = _json.load(f)
+            if saved.get("date") == today:
+                self._data = saved.get("tickers", {})
+                self._date = today
+                return
+        except Exception:
+            pass
+        self._data = {}
+        self._date = ""
+
+    def _save(self) -> None:
+        payload = {"date": self._date, "tickers": self._data}
+        tmp = _EARNINGS_CACHE_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            _json.dump(payload, f, indent=2, default=str)
+        _os.replace(tmp, _EARNINGS_CACHE_PATH)
+
+
 def get_pre_event_context() -> tuple[bool, str]:
     """
     Returns (pre_event_flag, description).
