@@ -29,6 +29,61 @@ logger = get_logger(__name__)
 
 ET = ZoneInfo("America/New_York")
 
+# ── Correlated group definitions ───────────────────────────────────────────────
+CORRELATED_GROUPS: dict[str, list[str]] = {
+    "energy_industrial": [
+        "XLE", "XLI", "XLB", "XOM", "CVX", "COP", "SLB", "HAL",
+        "FANG", "MPC", "OXY", "ETN", "GE", "CAT", "DE",
+    ],
+    "financials": [
+        "XLF", "BAC", "C", "JPM", "GS", "MS", "SCHW", "WFC", "AXP",
+    ],
+    "tech_semis": [
+        "XLK", "NVDA", "AVGO", "INTC", "SMCI", "AMAT", "LRCX",
+        "AMD", "QCOM", "AAPL", "MSFT", "GOOGL", "META",
+    ],
+}
+
+MAX_CORRELATED_GROUP_POSITIONS = 3
+
+
+def check_correlated_group_cap(
+    ticker: str,
+    direction: str,
+    open_trades: list[dict],
+) -> tuple[bool, str]:
+    """
+    Check if adding a new position in `ticker` would exceed the per-group cap.
+
+    Returns:
+        (allowed, reason) — allowed=True means entry is permitted
+    """
+    candidate_group = None
+    for group_name, members in CORRELATED_GROUPS.items():
+        if ticker in members:
+            candidate_group = group_name
+            break
+
+    if candidate_group is None:
+        return True, ""
+
+    group_members = set(CORRELATED_GROUPS[candidate_group])
+    same_direction_count = sum(
+        1
+        for t in open_trades
+        if t.get("ticker") in group_members and t.get("action") == direction
+    )
+
+    if same_direction_count >= MAX_CORRELATED_GROUP_POSITIONS:
+        reason = (
+            f"Correlated group cap: {same_direction_count}/{MAX_CORRELATED_GROUP_POSITIONS} "
+            f"{direction} positions in '{candidate_group}' group already open"
+        )
+        return False, reason
+
+    return True, ""
+
+
 # ── Adaptive risk params (written by PerformanceTracker.run_eod_learning) ─────
 import os as _os
 _RISK_PARAMS_FILE = _os.path.join(
@@ -86,6 +141,12 @@ TRAIL_PROTECT_RATIO       = 0.50    # keep at least 50% of peak gains
 
 # Minimum snapshots before momentum calculations are meaningful
 MIN_SNAPSHOTS_FOR_MOMENTUM = 2
+
+# Minimum checks before momentum-based exits fire (≈ 90 min at 15-min cadence).
+# Options are noisy in the first hour: theta decay and IV changes can move the option
+# ±10–15% without the underlying reversing. Give positions time to develop before
+# applying reversal stops, breakeven protection, or trailing logic.
+MIN_HOLD_CHECKS = 6
 
 
 class RiskSignal(BaseModel):
@@ -157,8 +218,10 @@ class RiskManagementAgent:
             )
 
         # 2. Sharp reversal — was profitable, now reversing fast
+        # Require MIN_HOLD_CHECKS before firing: early price action is noisy
+        # (theta + IV changes can cause -50% of peak swings that later recover).
         elif (momentum_label == "reversing" and peak > BREAKEVEN_THRESHOLD
-              and pnl_pct < peak * 0.5 and checks >= MIN_SNAPSHOTS_FOR_MOMENTUM):
+              and pnl_pct < peak * 0.5 and checks >= MIN_HOLD_CHECKS):
             action = "stop"
             reasoning = (
                 f"Momentum reversal — was {peak:+.1%}, now {pnl_pct:+.1%} "
@@ -192,11 +255,14 @@ class RiskManagementAgent:
                     f"Momentum: {momentum_label}. Banking gains."
                 )
 
-        # 5. Breakeven protection — was profitable, fading back to zero
+        # 5. Breakeven protection — was profitable, fading back near zero
+        # * Require MIN_HOLD_CHECKS (≈ 90 min) — early retracements are theta/IV noise.
+        # * Fade threshold lowered to 0.25× peak (was 0.40×): only stop when the gain
+        #   is nearly gone, not when it's pulled back by 60%.
         elif (peak >= BREAKEVEN_THRESHOLD
-              and pnl_pct < BREAKEVEN_THRESHOLD * 0.4
+              and pnl_pct < BREAKEVEN_THRESHOLD * 0.25
               and momentum_label in ("fading", "reversing")
-              and checks >= BREAKEVEN_MIN_CHECKS):
+              and checks >= MIN_HOLD_CHECKS):
             action = "stop"
             reasoning = (
                 f"Breakeven stop — was {peak:+.1%}, faded to {pnl_pct:+.1%}. "
@@ -331,6 +397,12 @@ class RiskManagementAgent:
         stop = base_stop
         target = base_target
         trail_stop = None
+
+        # ── Early hold window — suppress trailing until position settles ─────
+        # Options oscillate ±10–15% in the first 90 min from theta and IV noise.
+        # Only apply trailing/momentum logic once we have enough price history.
+        if checks < MIN_HOLD_CHECKS:
+            return stop, target, None
 
         # ── Extend target when momentum is strong ────────────────────────
         if momentum == "strong_up" and pnl_pct > 0:
