@@ -1,8 +1,8 @@
 {
   "breakeven_threshold": 0.11,
   "breakeven_min_checks": 3,
-  "stop_loss_pct": 0.0,
-  "take_profit_pct": 0.3,
+  "stop_loss_pct": -0.1,
+  "take_profit_pct": 0.25,
   "trail_trigger_ratio": 0.3,
   "eod_tp_scale": {
     "15": 0.2,
@@ -14,21 +14,39 @@
     "3": -0.2,
     "5": -0.25
   },
-  "last_updated": "2026-03-13",
+  "last_updated": "2026-03-26",
   "learning_notes": [
-    "Breakeven raised 11% \u2192 8%: stop-wins avg 2.8% (too small), max 4.9%",
-    "Stop tightened -10% \u2192 -5%: avg loss -30.8% gaps through stop",
-    "Trail trigger lowered 30% \u2192 30%: median win only 3.9%",
-    "CRITICAL: Loss/win asymmetry \u2014 avg loss 30.8% vs avg win 6.9% (4.5x). Tightening stops and raising breakeven."
+    "Breakeven raised 8% -> 8%: stop-wins avg 3.1% (too small), max 4.9%",
+    "Stop tightened -8% -> -3%: avg loss -28.6% gaps through stop",
+    "Trail trigger lowered 25% -> 30%: median win only 4.8%",
+    "CRITICAL: Loss/win asymmetry \u2014 avg loss 28.6% vs avg win 6.7% (4.3x). Tightening stops and raising breakeven.",
+    "[StatAnalysis] Strategy grade: F | 4 signals",
+    "[StatAnalysis] CRITICAL: Win rate is significantly BELOW 50% \u2014 strategy is losing money systematically.",
+    "[StatAnalysis] CRITICAL: Win rate (27%) is BELOW breakeven (81%). Edge margin: -54.1%."
   ],
   "stats_snapshot": {
-    "total_trades": 21,
-    "win_rate": 0.5238095238095238,
-    "avg_win": 0.069,
-    "avg_loss": -0.3082,
-    "stop_wins": 6,
+    "total_trades": 52,
+    "win_rate": 0.2692307692307692,
+    "avg_win": 0.067,
+    "avg_loss": -0.2863,
+    "stop_wins": 7,
     "target_wins": 1,
     "eod_wins": 1
   },
-  "hold_threshold": 55
+  "hold_threshold": 60,
+  "hard_stop_pct": -0.35,
+  "peak_portfolio_value": 77872.94,
+  "drawdown_recovery_mode": false,
+  "llm_analyst_verdict": "",
+  "llm_top_issues": [],
+  "llm_recommended_focus": "",
+  "vix_entry_gate_enabled": true,
+  "vix_entry_gate_threshold": 22.0,
+  "feature_flags": {
+    "vix_entry_gate": true,
+    "vix_term_structure_score": false,
+    "intraday_momentum_confirmation": false,
+    "earnings_iv_expansion_bonus": false,
+    "portfolio_heat_gate": false
+  }
 }

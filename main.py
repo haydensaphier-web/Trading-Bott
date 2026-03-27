@@ -122,6 +122,20 @@ def market_is_open() -> bool:
         return False
 
 
+def _check_vix_entry_gate(vix: float, vix9d_ratio: float, threshold: float) -> bool:
+    """
+    Returns True (blocked) if VIX is elevated AND the short-end fear spike is confirmed.
+
+    Conditions:
+      - vix > threshold (default 22.0)
+      - vix9d_ratio > 1.05 (near-term fear > 30-day fear)
+      - vix > 0 (data available)
+    """
+    if vix <= 0:
+        return False
+    return vix > threshold and vix9d_ratio > 1.05
+
+
 async def get_sector(
     spy_trend: str = "unknown",
     sector_momentum: "dict[str, float] | None" = None,
@@ -410,6 +424,24 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False):
     logger.info(f"SECTOR: {sector.sector} ({sector.bias}) | {watchlist}")
     logger.info(f"REASON: {sector.reasoning}")
     logger.info("=" * 60)
+
+    # ── A4: VIX entry gate ────────────────────────────────────────────────────
+    import json as _json
+    import os as _os
+    _rp_path = _os.path.join(_os.path.dirname(__file__), "performance", "risk_params.json")
+    try:
+        with open(_rp_path) as _f:
+            _rp = _json.load(_f)
+    except Exception:
+        _rp = {}
+    _vix_gate_on = _rp.get("feature_flags", {}).get("vix_entry_gate", True)
+    _vix_threshold = float(_rp.get("vix_entry_gate_threshold", 22.0))
+    if _vix_gate_on and _check_vix_entry_gate(regime.vix, regime.vix9d_ratio, _vix_threshold):
+        logger.warning(
+            f"[Main] VIX ENTRY GATE: vix={regime.vix:.1f} > {_vix_threshold:.0f} "
+            f"AND vix9d_ratio={regime.vix9d_ratio:.2f} > 1.05 — blocking all new entries this scan"
+        )
+        return
 
     pm_context   = get_premarket_context()
     orchestrator = Orchestrator(
