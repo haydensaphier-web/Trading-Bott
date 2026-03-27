@@ -45,6 +45,18 @@ _tracker = PerformanceTracker()
 # Ticker cooldown — no re-entry on a ticker that lost today
 _ticker_cooldown: dict[str, str] = {}  # ticker -> date when it was cooled down
 
+from dataclasses import dataclass as _dataclass
+
+@_dataclass
+class DeferredEntry:
+    decision: object   # TradeDecision
+    result:   object   # ExecutionResult
+    deferred_at: str   # ISO timestamp
+
+# Deferred entries — signals that need intraday momentum confirmation
+# Cleared at 14:00 ET (too late to enter) and at bot restart
+_deferred_entries: dict = {}  # ticker → DeferredEntry
+
 # Accelerated stop state — tracks consecutive below-threshold checks per symbol
 _at_risk_hit: dict[str, int] = {}
 _ACCEL_STOP_THRESHOLD = -0.08   # 8% down triggers monitoring
@@ -134,6 +146,28 @@ def _check_vix_entry_gate(vix: float, vix9d_ratio: float, threshold: float) -> b
     if vix <= 0:
         return False
     return vix > threshold and vix9d_ratio > 1.05
+
+
+def _intraday_momentum_agrees(direction: str, intraday_bars) -> bool:
+    """
+    Returns True if the last 4 intraday 5-min bars confirm the trade direction,
+    or if intraday data is unavailable (non-blocking fallback).
+
+    Momentum = (last close - first open of last 4 bars) / first open.
+    Positive → buy_call agrees. Negative → buy_put agrees.
+    """
+    if intraday_bars is None or len(intraday_bars) < 2:
+        return True   # no data → don't block
+    try:
+        first_open = float(intraday_bars["open"].iloc[-4]) if len(intraday_bars) >= 4 else float(intraday_bars["open"].iloc[0])
+        last_close = float(intraday_bars["close"].iloc[-1])
+        move = (last_close - first_open) / first_open
+        if direction == "buy_call":
+            return move > 0
+        else:
+            return move < 0
+    except Exception:
+        return True
 
 
 async def get_sector(
@@ -528,6 +562,51 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False):
             r.rejection_reason = group_reason
             continue
         candidates.append((d, r))
+
+    # ── C2: Intraday momentum confirmation (flag-gated) ──────────────────────
+    import json as _rp_json2
+    _rp_path2 = os.path.join(os.path.dirname(__file__), "performance", "risk_params.json")
+    try:
+        with open(_rp_path2) as _f2:
+            _rp2 = _rp_json2.load(_f2)
+    except Exception:
+        _rp2 = {}
+    _intraday_gate_on = _rp2.get("feature_flags", {}).get("intraday_momentum_confirmation", False)
+
+    if _intraday_gate_on:
+        import asyncio as _asyncio2
+        from datetime import datetime as _dt2
+        now_et = _dt2.now(ET)
+        # Expire deferred entries after 14:00 ET
+        if now_et.hour >= 14:
+            _deferred_entries.clear()
+
+        surviving_candidates = []
+        for d, r in candidates:
+            intraday = None
+            try:
+                from data.market_data import MarketDataClient as _MDC2
+                intraday = await _asyncio2.to_thread(
+                    _MDC2().get_intraday, d.ticker
+                )
+            except Exception:
+                pass
+
+            if _intraday_momentum_agrees(d.action, intraday):
+                surviving_candidates.append((d, r))
+                _deferred_entries.pop(d.ticker, None)
+            else:
+                _deferred_entries[d.ticker] = DeferredEntry(
+                    decision=d, result=r,
+                    deferred_at=_dt2.now(ET).isoformat(),
+                )
+                r.success = False
+                r.rejection_reason = "Intraday momentum disagrees — deferred to next scan"
+                logger.info(
+                    f"[Main] C2 defer: {d.ticker} {d.action} — "
+                    f"intraday momentum disagrees, checking next scan"
+                )
+        candidates = surviving_candidates
 
     # ── Primary conviction gate — enforce before research graph ──────────────
     # Catches scores that never met the threshold regardless of research outcome.
