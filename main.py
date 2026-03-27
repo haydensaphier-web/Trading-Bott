@@ -637,6 +637,7 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False):
                     premium=result.premium_per_contract or 0.0,
                     signals=decision.signals,
                     bull_bear_score=decision.bull_bear_score,
+                    quant_signal=scan_result.quant_signals.get(result.ticker),
                 )
         elif result.success and not is_winner:
             # Runner-up — was valid but not selected

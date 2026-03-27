@@ -12,10 +12,10 @@ Weight adjustment logic:
   After each closed trade, each agent is scored with a confidence-weighted
   alignment value (float) based on whether its signal aligned with the
   profitable direction.
-    buy_call + win  → bullish signals were correct
-    buy_put  + win  → bearish signals were correct
-    buy_call + loss → bullish signals were wrong
-    buy_put  + loss → bearish signals were wrong
+    buy_call + win  -> bullish signals were correct
+    buy_put  + win  -> bearish signals were correct
+    buy_call + loss -> bullish signals were wrong
+    buy_put  + loss -> bearish signals were wrong
   Neutral signals (e.g. sentiment ~0, options=sell_spread) score 0 — no adjustment.
   Learning rate is adaptive: decays with experience, boosted on loss streaks,
   reduced on win streaks. Weight updates are scaled by P&L magnitude.
@@ -73,7 +73,44 @@ DEFAULT_RISK_PARAMS: dict = {
     "dte_stop_tighten": {1: -0.12, 2: -0.15, 3: -0.20, 5: -0.25},
     "last_updated": None,
     "learning_notes": [],
+    # Drawdown circuit breaker state — persisted so it survives restarts
+    "peak_portfolio_value": 0.0,
+    "drawdown_recovery_mode": False,
 }
+
+
+def _serialize_quant_signal(signal) -> dict | None:
+    """
+    Serialize a QuantSignal dataclass to a flat dict for trade record storage.
+    Returns None if signal is None.
+    """
+    if signal is None:
+        return None
+    fields = [
+        # Gate values
+        "iv_rv_ratio", "adx", "di_plus", "di_minus", "roc_5d", "roc_10d",
+        "volume_ratio", "bb_pct", "atr_pct", "price_vs_ema200_pct",
+        # Gate D composite
+        "signal_score", "signal_score_gate", "min_signal_score",
+        # Trend quality flags
+        "adx_rising", "ema_stack_aligned", "macd_accelerating", "macd_histogram",
+        # Breakout / squeeze flags
+        "breakout_52w", "bb_squeeze_fired", "rsi_divergence",
+        # Options flow flags
+        "unusual_options_flow", "options_vol_oi_ratio", "pc_oi_ratio", "pc_oi_squeeze",
+        # External confirmation flags
+        "sector_etf_aligned", "sector_etf_roc_1d", "sector_etf_roc_5d",
+        "rs_divergence", "rs_vs_sector", "orb_confirmed", "orb_high", "orb_low",
+        # Catalyst / timing
+        "days_to_earnings", "earnings_blocked", "earnings_window",
+        # Vol environment
+        "hv_pct_rank", "hv_low_rank",
+        # Thresholds used at entry
+        "iv_rv_threshold", "adx_threshold", "roc_threshold", "volume_threshold",
+        # Context
+        "sector", "spy_trend", "regime",
+    ]
+    return {f: getattr(signal, f, None) for f in fields}
 
 
 class PerformanceTracker:
@@ -88,8 +125,105 @@ class PerformanceTracker:
         self._risk_params = self._load_json(
             RISK_PARAMS_FILE, default=DEFAULT_RISK_PARAMS.copy(),
         )
+        # Drawdown tracking: peak is persisted in risk_params so it survives restarts.
+        self._peak_portfolio_value: float = float(
+            self._risk_params.get("peak_portfolio_value", 0.0) or 0.0
+        )
+        # Recovery mode: True when drawdown hit >=15% and has not yet recovered to -7%
+        self._recovery_mode: bool = bool(
+            self._risk_params.get("drawdown_recovery_mode", False)
+        )
 
     # ── Public API ─────────────────────────────────────────────────────────────
+
+    def update_peak(self, current_portfolio_value: float) -> None:
+        """
+        Update the peak portfolio value if the current value is a new high.
+        Also clears recovery mode once portfolio recovers to within -7% of peak.
+        Call this once per scan before get_drawdown_size_multiplier_for_value().
+        """
+        if current_portfolio_value <= 0:
+            return
+
+        changed = False
+
+        # Update peak if new high
+        if current_portfolio_value > self._peak_portfolio_value:
+            self._peak_portfolio_value = current_portfolio_value
+            changed = True
+            logger.info(
+                f"[Tracker] New portfolio peak: ${self._peak_portfolio_value:,.2f}"
+            )
+
+        # Check recovery mode exit: drawdown has recovered to -7% watermark
+        if self._recovery_mode and self._peak_portfolio_value > 0:
+            dd = (self._peak_portfolio_value - current_portfolio_value) / self._peak_portfolio_value
+            if dd <= 0.07:
+                self._recovery_mode = False
+                changed = True
+                logger.info(
+                    f"[Tracker] Drawdown recovery complete — drawdown now {dd:.1%} <= 7% "
+                    f"watermark. Returning to normal sizing."
+                )
+
+        if changed:
+            self._persist_drawdown_state()
+
+    def get_drawdown_size_multiplier_for_value(self, current_portfolio_value: float) -> float:
+        """
+        Progressive drawdown reduction protocol (call after update_peak):
+
+          < 5%   drawdown  -> 1.0  (full size)
+          5-10%  drawdown  -> 0.75 (25% reduction)
+          10-15% drawdown  -> 0.50 (half size)
+          >= 15% drawdown  -> 0.0  (circuit breaker — halt all new trades)
+          recovery mode    -> 0.5  (half size until recovered to -7% watermark)
+
+        Returns a float multiplier to compound with the regime size_multiplier.
+        """
+        if current_portfolio_value <= 0 or self._peak_portfolio_value <= 0:
+            return 1.0
+
+        # Recovery mode overrides normal drawdown calculation
+        if self._recovery_mode:
+            logger.warning(
+                f"[Tracker] Recovery mode active — position sizes at 50% until "
+                f"drawdown recovers to <=7% of peak ${self._peak_portfolio_value:,.2f}"
+            )
+            return 0.5
+
+        dd = (self._peak_portfolio_value - current_portfolio_value) / self._peak_portfolio_value
+
+        if dd < 0.05:
+            return 1.0
+        elif dd < 0.10:
+            logger.warning(
+                f"[Tracker] Drawdown {dd:.1%} (5-10% band) — "
+                f"reducing new position sizes by 25% (0.75x)"
+            )
+            return 0.75
+        elif dd < 0.15:
+            logger.warning(
+                f"[Tracker] Drawdown {dd:.1%} (10-15% band) — "
+                f"reducing new position sizes by 50% (0.50x)"
+            )
+            return 0.50
+        else:
+            # >= 15% — trigger circuit breaker and enter recovery mode
+            logger.error(
+                f"[Tracker] DRAWDOWN CIRCUIT BREAKER TRIGGERED: {dd:.1%} from peak "
+                f"${self._peak_portfolio_value:,.2f} — halting all new trades. "
+                f"Entering recovery mode (half sizing until drawdown <= 7%)."
+            )
+            self._recovery_mode = True
+            self._persist_drawdown_state()
+            return 0.0
+
+    def _persist_drawdown_state(self) -> None:
+        """Save peak_portfolio_value and recovery_mode to risk_params.json."""
+        self._risk_params["peak_portfolio_value"] = round(self._peak_portfolio_value, 4)
+        self._risk_params["drawdown_recovery_mode"] = self._recovery_mode
+        self._save_json(RISK_PARAMS_FILE, self._risk_params)
 
     def record_open(
         self,
@@ -100,9 +234,13 @@ class PerformanceTracker:
         premium: float,
         signals: dict,
         bull_bear_score: float,
+        quant_signal=None,
     ):
         """Save a newly opened trade with its agent signals."""
         closed_count = sum(1 for t in self._trades if t["closed"])
+        # Extract stock price at entry from signals for directional accuracy tracking
+        entry_stock_price = signals.get("tech_close") if signals else None
+
         trade = {
             "id":            f"{option_symbol}_{datetime.now(ET).strftime('%Y%m%d%H%M%S')}",
             "trade_number":  closed_count + len([t for t in self._trades if not t["closed"]]) + 1,
@@ -113,8 +251,10 @@ class PerformanceTracker:
             "premium":       premium,
             "open_date":     date.today().isoformat(),
             "open_time":     datetime.now(ET).isoformat(),
+            "entry_stock_price": entry_stock_price,  # underlying price at entry
             "signals":       signals,
             "bull_bear_score": bull_bear_score,
+            "quant":         _serialize_quant_signal(quant_signal),
             "closed":        False,
             "pnl_pct":       None,
             "outcome":       None,
@@ -150,10 +290,19 @@ class PerformanceTracker:
             f"hold_score={hold_score} | P&L at decision={pnl_at_decision:+.1%}"
         )
 
-    def record_close(self, option_symbol: str, pnl_pct: float, close_reason: str):
+    def record_close(
+        self,
+        option_symbol: str,
+        pnl_pct: float,
+        close_reason: str,
+        close_stock_price: Optional[float] = None,
+    ):
         """
         Mark a trade as closed, record P&L, and trigger weight adjustment.
         Falls back to ticker-based lookup if exact symbol doesn't match.
+
+        close_stock_price: underlying price at exit — used to compute
+        underlying_direction_correct (did the stock move the right way?).
         """
         trade = self._find_open_trade(option_symbol)
         if trade is None:
@@ -161,23 +310,66 @@ class PerformanceTracker:
             return
 
         outcome = "win" if pnl_pct > 0 else "loss"
-        trade.update({
+
+        # Directional accuracy: did the underlying move in the predicted direction?
+        direction_correct = None
+        entry_px = trade.get("entry_stock_price")
+        if entry_px and close_stock_price and entry_px > 0:
+            underlying_moved_up = close_stock_price > entry_px
+            predicted_up = trade.get("action") == "buy_call"
+            direction_correct = (underlying_moved_up == predicted_up)
+
+        update = {
             "closed":       True,
             "pnl_pct":      round(pnl_pct, 4),
             "outcome":      outcome,
             "close_reason": close_reason,
             "close_date":   date.today().isoformat(),
-        })
+        }
+        if close_stock_price is not None:
+            update["close_stock_price"] = round(close_stock_price, 4)
+        if direction_correct is not None:
+            update["underlying_direction_correct"] = direction_correct
+        trade.update(update)
         self._save_json(TRADES_FILE, self._trades)
         logger.info(
             f"[Tracker] Closed: {trade['option_symbol']} | {outcome} | "
             f"P&L={pnl_pct:+.1%} | reason={close_reason}"
         )
         self._update_weights(trade)
+        self._run_stat_engine_if_ready()
 
     def get_open_trades(self) -> list[dict]:
         """Return all trades currently marked as open (closed=False)."""
         return [t for t in self._trades if not t["closed"]]
+
+    def get_today_realized_pnl_dollars(self) -> float:
+        """
+        Return total realized P&L in dollars for today's closed trades.
+        Used by the daily loss circuit breaker in main.py.
+        Returns a negative number on net losses, positive on net gains.
+        Note: premium is stored as $/contract (midpoint * 100 shares), so
+        cost basis = premium * contracts (no additional *100 needed).
+        """
+        today = date.today().isoformat()
+        today_closed = [
+            t for t in self._trades
+            if t.get("close_date") == today
+            and t["closed"]
+            and t.get("outcome") not in ("cancelled", None)
+            and t.get("pnl_pct") is not None
+        ]
+        total_dollars = 0.0
+        for t in today_closed:
+            # pnl_pct is the fractional P&L on the option premium
+            # premium is already stored as $/contract (midpoint × 100 shares)
+            premium = t.get("premium", 0.0) or 0.0
+            contracts = t.get("contracts", 1) or 1
+            pnl_pct = t.get("pnl_pct", 0.0) or 0.0
+            # cost basis = premium * contracts (premium is already per-contract dollars)
+            cost_basis = premium * contracts
+            total_dollars += pnl_pct * cost_basis
+        return round(total_dollars, 2)
 
     def cancel_ghost_trade(self, option_symbol: str):
         """
@@ -327,52 +519,40 @@ class PerformanceTracker:
         notes = []
 
         # ── 1. Optimize breakeven threshold ──────────────────────────────────
-        # Problem: stopping winners at +1-5% kills upside.
-        # Solution: analyze wins that were stopped via "stop" with small gains.
-        # If most "stop" wins are tiny, the breakeven threshold is too aggressive.
         stop_wins = [t for t in wins if t.get("close_reason") == "stop"]
         target_wins = [t for t in wins if t.get("close_reason") == "target"]
         eod_wins = [t for t in wins if t.get("close_reason") == "eod"]
 
-        # Current breakeven threshold
         old_be = self._risk_params.get("breakeven_threshold", 0.05)
 
         if stop_wins:
             avg_stop_win = _avg([t["pnl_pct"] for t in stop_wins])
             max_stop_win = max(t["pnl_pct"] for t in stop_wins)
 
-            # If stop wins average less than 5%, breakeven is choking winners
-            # Raise the threshold so small gains aren't closed prematurely
             if avg_stop_win < 0.08:
-                # Raise breakeven: let winners breathe more
-                # Use the 75th percentile of stop-win P&L as new threshold
                 sorted_pnls = sorted([t["pnl_pct"] for t in stop_wins])
                 p75_idx = int(len(sorted_pnls) * 0.75)
                 new_be = max(sorted_pnls[p75_idx] + 0.02, 0.08)
-                new_be = min(new_be, 0.20)  # cap at 20%
+                new_be = min(new_be, 0.20)
                 notes.append(
-                    f"Breakeven raised {old_be:.0%} → {new_be:.0%}: "
+                    f"Breakeven raised {old_be:.0%} -> {new_be:.0%}: "
                     f"stop-wins avg {avg_stop_win:.1%} (too small), "
                     f"max {max_stop_win:.1%}"
                 )
             elif avg_stop_win > 0.15 and len(target_wins) > len(stop_wins):
-                # Stop wins are healthy and targets are hitting — slightly lower
                 new_be = max(old_be - 0.02, 0.05)
                 notes.append(
-                    f"Breakeven lowered {old_be:.0%} → {new_be:.0%}: "
+                    f"Breakeven lowered {old_be:.0%} -> {new_be:.0%}: "
                     f"stop-wins healthy at {avg_stop_win:.1%}"
                 )
             else:
                 new_be = old_be
         else:
-            # No stop wins at all — keep current or use default
             new_be = max(old_be, 0.08)
             if new_be != old_be:
                 notes.append(f"Breakeven raised to {new_be:.0%} (no stop-wins to analyze)")
 
         # ── 2. Optimize stop-loss ────────────────────────────────────────────
-        # Look at loss distribution to set stop where we cut most losses
-        # but don't stop out positions that would have recovered
         old_sl = self._risk_params.get("stop_loss_pct", -0.40)
 
         if losses:
@@ -380,20 +560,16 @@ class PerformanceTracker:
             avg_loss = _avg(loss_pnls)
             median_loss = loss_pnls[len(loss_pnls) // 2]
 
-            # If average loss is much worse than stop level, stops aren't triggering
-            # fast enough (positions gap through stops) — tighten
             if avg_loss < old_sl - 0.10:
-                new_sl = max(old_sl + 0.05, -0.50)  # tighten by 5%
+                new_sl = max(old_sl + 0.05, -0.50)
                 notes.append(
-                    f"Stop tightened {old_sl:.0%} → {new_sl:.0%}: "
+                    f"Stop tightened {old_sl:.0%} -> {new_sl:.0%}: "
                     f"avg loss {avg_loss:.1%} gaps through stop"
                 )
-            # If most losses cluster well above the stop, we might be stopping
-            # too early — loosen slightly to give positions room
             elif median_loss > old_sl + 0.10 and len(wins) > len(losses):
-                new_sl = max(old_sl - 0.03, -0.55)  # loosen by 3%
+                new_sl = max(old_sl - 0.03, -0.55)
                 notes.append(
-                    f"Stop loosened {old_sl:.0%} → {new_sl:.0%}: "
+                    f"Stop loosened {old_sl:.0%} -> {new_sl:.0%}: "
                     f"median loss {median_loss:.1%} above stop, win rate positive"
                 )
             else:
@@ -401,29 +577,31 @@ class PerformanceTracker:
         else:
             new_sl = old_sl
 
+        SL_FLOOR = -0.10
+        SL_CEIL  = -0.55
+        new_sl = min(new_sl, SL_FLOOR)
+        new_sl = max(new_sl, SL_CEIL)
+
         # ── 3. Optimize take-profit ──────────────────────────────────────────
         old_tp = self._risk_params.get("take_profit_pct", 0.75)
 
         if target_wins:
             avg_target = _avg([t["pnl_pct"] for t in target_wins])
-            # If targets are consistently hit, maybe we can reach higher
             if len(target_wins) >= 3 and avg_target >= old_tp * 0.9:
-                new_tp = min(old_tp + 0.05, 1.50)  # raise target by 5%
+                new_tp = min(old_tp + 0.05, 1.50)
                 notes.append(
-                    f"Target raised {old_tp:.0%} → {new_tp:.0%}: "
+                    f"Target raised {old_tp:.0%} -> {new_tp:.0%}: "
                     f"hitting targets consistently ({len(target_wins)} hits, avg {avg_target:.1%})"
                 )
             else:
                 new_tp = old_tp
         elif wins and not target_wins:
-            # No target wins — all wins are from stops/eod with small gains
-            # Lower target to actually capture some profits
             max_win = max(t["pnl_pct"] for t in wins)
             if max_win < old_tp * 0.5:
-                new_tp = max(max_win * 1.5, 0.30)  # set target at 1.5x best win
-                new_tp = min(new_tp, old_tp)  # never raise from this path
+                new_tp = max(max_win * 1.5, 0.30)
+                new_tp = min(new_tp, old_tp)
                 notes.append(
-                    f"Target lowered {old_tp:.0%} → {new_tp:.0%}: "
+                    f"Target lowered {old_tp:.0%} -> {new_tp:.0%}: "
                     f"no target hits, best win was {max_win:.1%}"
                 )
             else:
@@ -432,23 +610,21 @@ class PerformanceTracker:
             new_tp = old_tp
 
         # ── 4. Optimize trail trigger ────────────────────────────────────────
-        # Trail should kick in once we have meaningful gains to protect
         old_trail = self._risk_params.get("trail_trigger_ratio", 0.52)
 
         if wins:
             win_pnls = sorted([t["pnl_pct"] for t in wins])
-            # If most wins are small, lower trail to protect them earlier
             median_win = win_pnls[len(win_pnls) // 2]
             if median_win < 0.10:
                 new_trail = max(old_trail - 0.05, 0.30)
                 notes.append(
-                    f"Trail trigger lowered {old_trail:.0%} → {new_trail:.0%}: "
+                    f"Trail trigger lowered {old_trail:.0%} -> {new_trail:.0%}: "
                     f"median win only {median_win:.1%}"
                 )
             elif median_win > 0.30:
                 new_trail = min(old_trail + 0.03, 0.65)
                 notes.append(
-                    f"Trail trigger raised {old_trail:.0%} → {new_trail:.0%}: "
+                    f"Trail trigger raised {old_trail:.0%} -> {new_trail:.0%}: "
                     f"median win healthy {median_win:.1%}"
                 )
             else:
@@ -461,7 +637,6 @@ class PerformanceTracker:
             avg_win = _avg([t["pnl_pct"] for t in wins])
             avg_loss = _avg([abs(t["pnl_pct"]) for t in losses])
             if avg_loss > avg_win * 3:
-                # Losses are 3x+ larger than wins — critical asymmetry
                 notes.append(
                     f"CRITICAL: Loss/win asymmetry — avg loss {avg_loss:.1%} "
                     f"vs avg win {avg_win:.1%} ({avg_loss/avg_win:.1f}x). "
@@ -469,13 +644,14 @@ class PerformanceTracker:
                 )
                 new_sl = max(new_sl + 0.05, old_sl + 0.05)
                 new_sl = max(new_sl, -0.50)
+                new_sl = min(new_sl, SL_FLOOR)
                 new_be = min(new_be + 0.03, 0.20)
 
         # ── 6. Calibrate overnight hold threshold ────────────────────────────
         new_hold_threshold = self._calibrate_hold_threshold(all_closed)
         if new_hold_threshold != self._risk_params.get("hold_threshold", 55):
             notes.append(
-                f"Hold threshold adjusted → {new_hold_threshold} "
+                f"Hold threshold adjusted -> {new_hold_threshold} "
                 f"(was {self._risk_params.get('hold_threshold', 55)})"
             )
 
@@ -484,6 +660,67 @@ class PerformanceTracker:
 
         # ── 8. Run statistical significance analysis ──────────────────────────
         self._run_strategy_analysis(all_closed, notes)
+
+        # ── 9. LLM analyst pass — quant trading lens on performance ─────────
+        today_str = date.today().isoformat()
+        today_closed = [t for t in all_closed if t.get("close_date") == today_str]
+        llm_analysis = {}
+        try:
+            from agents.eod_analyst import EODAnalystAgent
+            analyst = EODAnalystAgent()
+            llm_analysis = analyst.analyze(
+                all_closed=all_closed,
+                today_closed=today_closed,
+                deterministic_params={
+                    "breakeven_threshold": round(new_be, 4),
+                    "stop_loss_pct":       round(new_sl, 4),
+                    "take_profit_pct":     round(new_tp, 4),
+                    "trail_trigger_ratio": round(new_trail, 4),
+                    "hold_threshold":      new_hold_threshold,
+                    "learning_notes":      notes,
+                },
+                current_weights=self._wdata["weights"].copy(),
+            )
+            # Merge LLM parameter overrides (already safety-rail validated)
+            overrides = llm_analysis.get("parameter_overrides", {})
+            if overrides.get("stop_loss_pct") is not None:
+                new_sl = overrides["stop_loss_pct"]
+                notes.append(f"LLM override stop_loss → {new_sl:.0%}: {llm_analysis.get('analyst_verdict', '')[:80]}")
+            if overrides.get("take_profit_pct") is not None:
+                new_tp = overrides["take_profit_pct"]
+                notes.append(f"LLM override take_profit → {new_tp:.0%}")
+            if overrides.get("breakeven_threshold") is not None:
+                new_be = overrides["breakeven_threshold"]
+                notes.append(f"LLM override breakeven → {new_be:.0%}")
+            if overrides.get("trail_trigger_ratio") is not None:
+                new_trail = overrides["trail_trigger_ratio"]
+                notes.append(f"LLM override trail_trigger → {new_trail:.0%}")
+            if overrides.get("hold_threshold") is not None:
+                new_hold_threshold = int(overrides["hold_threshold"])
+                notes.append(f"LLM override hold_threshold → {new_hold_threshold}")
+
+            # Apply agent weight nudges
+            nudges = llm_analysis.get("agent_weight_nudges", {})
+            if nudges:
+                w = self._wdata["weights"]
+                MIN_W, MAX_W = 0.05, 0.45
+                AGENT_MAX = {"technical": 0.45, "options": 0.25, "sentiment": 0.35, "llm_analysis": 0.45}
+                for agent, delta in nudges.items():
+                    if agent in w:
+                        new_w = max(MIN_W, min(AGENT_MAX.get(agent, MAX_W), w[agent] + delta))
+                        notes.append(f"LLM weight nudge {agent}: {w[agent]:.3f} → {new_w:.3f} (Δ{delta:+.3f})")
+                        w[agent] = round(new_w, 4)
+                # Re-normalize so weights sum to 1.0
+                total = sum(w.values())
+                if total > 0:
+                    for k in w:
+                        w[k] = round(w[k] / total, 4)
+                self._wdata["weights"] = w
+                self._save_json(WEIGHTS_FILE, self._wdata)
+                logger.info(f"[Tracker] LLM weight nudges applied: {nudges}")
+
+        except Exception as e:
+            logger.error(f"[Tracker] LLM analyst error (non-fatal, using deterministic): {e}")
 
         # ── Save updated params ──────────────────────────────────────────────
         self._risk_params.update({
@@ -495,6 +732,9 @@ class PerformanceTracker:
             "hold_threshold": new_hold_threshold,
             "last_updated": date.today().isoformat(),
             "learning_notes": notes,
+            "llm_analyst_verdict":   llm_analysis.get("analyst_verdict", ""),
+            "llm_top_issues":        llm_analysis.get("top_issues", []),
+            "llm_recommended_focus": llm_analysis.get("recommended_focus", ""),
             "stats_snapshot": {
                 "total_trades": len(all_closed),
                 "win_rate": len(wins) / len(all_closed),
@@ -504,8 +744,18 @@ class PerformanceTracker:
                 "target_wins": len(target_wins) if target_wins else 0,
                 "eod_wins": len(eod_wins) if eod_wins else 0,
             },
+            # Preserve drawdown state across EOD learning
+            "peak_portfolio_value": round(self._peak_portfolio_value, 4),
+            "drawdown_recovery_mode": self._recovery_mode,
         })
         self._save_json(RISK_PARAMS_FILE, self._risk_params)
+
+        # ── 10. Meta-analyst (quant-aware LLM — reads stat engine report) ────────
+        try:
+            from agents.meta_analyst import MetaAnalystAgent
+            MetaAnalystAgent().run()
+        except Exception as e:
+            logger.warning(f"[Tracker] MetaAnalyst failed (non-fatal): {e}")
 
         logger.info(
             f"[Tracker] EOD Learning complete | "
@@ -521,7 +771,7 @@ class PerformanceTracker:
         Nightly calibration: find the Hold Score threshold where overnight holds
         become net-positive by comparing P&L at hold decision vs. final close P&L.
 
-        Requires ≥10 completed overnight holds to calibrate; otherwise returns
+        Requires >= 10 completed overnight holds to calibrate; otherwise returns
         the current threshold unchanged.
         """
         current_threshold = self._risk_params.get("hold_threshold", 55)
@@ -533,17 +783,13 @@ class PerformanceTracker:
         if len(overnight) < 10:
             return current_threshold
 
-        # For each trade: overnight_gain = final_pnl - pnl_at_decision
-        # A positive overnight_gain means holding was better than closing at 3:30
-
         buckets: dict[int, list[float]] = {}
         for t in overnight:
             score  = t.get("hold_score", 50)
             gain   = (t["pnl_pct"] or 0.0) - t["pnl_at_hold_pct"]
-            bucket = (score // 10) * 10   # group into 0,10,20,...,90,100
+            bucket = (score // 10) * 10
             buckets.setdefault(bucket, []).append(gain)
 
-        # Find lowest score bucket where average overnight gain turns positive
         optimal = current_threshold
         for bucket in sorted(buckets.keys()):
             avg_gain = _avg(buckets[bucket])
@@ -551,12 +797,11 @@ class PerformanceTracker:
                 optimal = bucket
                 break
 
-        # Clamp to reasonable range [40, 75]
         optimal = max(40, min(75, optimal))
 
         if optimal != current_threshold:
             logger.info(
-                f"[Tracker] Hold threshold calibrated: {current_threshold} → {optimal} "
+                f"[Tracker] Hold threshold calibrated: {current_threshold} -> {optimal} "
                 f"(from {len(overnight)} overnight holds)"
             )
         return optimal
@@ -576,9 +821,8 @@ class PerformanceTracker:
             grade   = result.get("grade", "?")
             signals = result.get("actionable_signals", [])
             notes.append(f"[StatAnalysis] Strategy grade: {grade} | {len(signals)} signals")
-            # Surface the most critical signals into the daily learning notes
             critical = [s for s in signals if s.startswith("CRITICAL") or s.startswith("AGENT EDGE")]
-            for sig in critical[:3]:  # cap at 3 to avoid log noise
+            for sig in critical[:3]:
                 notes.append(f"[StatAnalysis] {sig}")
         except Exception as exc:
             logger.warning(f"[Tracker] Strategy analysis failed (non-fatal): {exc}")
@@ -596,7 +840,6 @@ class PerformanceTracker:
             import quantstats as qs
             import pandas as pd
 
-            # Build daily returns: aggregate P&L by close_date
             daily: dict[str, list] = {}
             for t in all_closed:
                 d = t.get("close_date")
@@ -606,7 +849,6 @@ class PerformanceTracker:
             if len(daily) < 3:
                 return
 
-            # Average P&L per day (treat each day as one "portfolio return")
             dates = sorted(daily.keys())
             returns_data = {d: sum(v) / len(v) for d, v in daily.items()}
             returns = pd.Series(returns_data)
@@ -620,7 +862,7 @@ class PerformanceTracker:
                 title="Trading Bot Performance",
                 download_filename=report_path,
             )
-            logger.info(f"[Tracker] Quantstats report written → {report_path}")
+            logger.info(f"[Tracker] Quantstats report written -> {report_path}")
 
         except ImportError:
             logger.debug("[Tracker] quantstats not installed — skipping report generation")
@@ -633,23 +875,18 @@ class PerformanceTracker:
         """
         Shift each agent's weight based on whether its signal aligned with the
         profitable direction of the just-closed trade.
-
-        Uses confidence-weighted alignment (float), magnitude-scaled learning
-        rate with adaptive decay, streak modifiers, and regime bonuses.
         """
         action  = trade["action"]
         outcome = trade["outcome"]
         signals = trade.get("signals", {})
         pnl_pct = trade.get("pnl_pct", 0.0)
 
-        # Determine which direction was correct
         if (action == "buy_call" and outcome == "win") or \
            (action == "buy_put"  and outcome == "loss"):
             correct = "bull"
         else:
             correct = "bear"
 
-        # Confidence-weighted alignment (float values)
         alignment = {
             "technical":    _tech_align(signals.get("tech_direction", "neutral"), correct,
                                         signals.get("tech_confidence", 0.5)),
@@ -659,31 +896,28 @@ class PerformanceTracker:
             "options":      _options_align(signals.get("options_strategy", "skip"), correct),
         }
 
-        # Adaptive learning rate: decays with experience
         closed_count = sum(1 for t in self._trades if t["closed"])
         lr = BASE_LR * (1.0 / (1.0 + 0.02 * closed_count))
 
-        # Magnitude weighting: scale by P&L size
         magnitude = min(abs(pnl_pct) * 2, 1.0)
         lr *= magnitude
 
-        # Streak detection
         all_closed = [t for t in self._trades if t["closed"] and t["pnl_pct"] is not None]
         win_streak, loss_streak = _current_streaks(all_closed)
         if loss_streak >= 3:
-            lr *= 1.5   # boost lr by 50% on 3+ loss streak
+            lr *= 0.5
         elif win_streak >= 5:
-            lr *= 0.7   # reduce lr by 30% on 5+ win streak
+            lr *= 0.7
 
-        # Regime detection and bonus
         regime = _detect_regime(all_closed)
 
         weights = self._wdata["weights"].copy()
-        for agent, score in alignment.items():
-            if score != 0.0:
-                weights[agent] *= (1 + lr * score)
 
-        # Regime bonus: in bear regime, boost technical; in bull, boost sentiment
+        for agent, score in alignment.items():
+            if score == 0:
+                continue
+            weights[agent] *= (1 + lr * score)
+
         if regime == "bear":
             weights["technical"] *= 1.10
         elif regime == "bull":
@@ -722,6 +956,24 @@ class PerformanceTracker:
         )
 
     # ── Helpers ────────────────────────────────────────────────────────────────
+
+    def _run_stat_engine_if_ready(self) -> None:
+        """
+        After each trade close, run the statistical learning engine if we have
+        enough closed trades. Updates gate thresholds in risk_params.json.
+        Non-fatal — failures are logged and suppressed.
+        """
+        closed = [t for t in self._trades if t.get("closed") and t.get("pnl_pct") is not None]
+        if len(closed) < 20:
+            return
+        try:
+            from performance.statistical_engine import StatisticalLearningEngine
+            engine = StatisticalLearningEngine()
+            updated = engine.run_and_update()
+            if updated:
+                logger.info("[Tracker] StatEngine: threshold update written to risk_params.json")
+        except Exception as e:
+            logger.warning(f"[Tracker] StatEngine run failed (non-fatal): {e}")
 
     def _find_open_trade(self, option_symbol: str) -> Optional[dict]:
         # Exact symbol match first
