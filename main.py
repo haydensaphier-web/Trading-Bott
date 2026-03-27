@@ -608,6 +608,36 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False):
                 )
         candidates = surviving_candidates
 
+    # ── C4: Portfolio heat gate (flag-gated) ─────────────────────────────────
+    _rp_path3 = os.path.join(os.path.dirname(__file__), "performance", "risk_params.json")
+    try:
+        import json as _j3
+        with open(_rp_path3) as _f3:
+            _rp3 = _j3.load(_f3)
+    except Exception:
+        _rp3 = {}
+    _heat_gate_on = _rp3.get("feature_flags", {}).get("portfolio_heat_gate", False)
+
+    if _heat_gate_on:
+        from agents.risk_manager import portfolio_heat
+        open_trades_for_heat = _tracker.get_open_trades()
+        heat_net, heat_level = portfolio_heat(open_trades_for_heat)
+        logger.info(f"[Main] Portfolio heat: net_delta={heat_net:+.0f} level={heat_level}")
+        if heat_level == "hot":
+            heat_filtered = []
+            for d, r in candidates:
+                reduces_heat = (
+                    (heat_net > 0 and d.action == "buy_put") or
+                    (heat_net < 0 and d.action == "buy_call")
+                )
+                if reduces_heat:
+                    heat_filtered.append((d, r))
+                else:
+                    r.success = False
+                    r.rejection_reason = f"Portfolio heat gate: net_delta={heat_net:+.0f} (hot)"
+                    logger.info(f"[Main] Heat gate: {d.ticker} blocked (net={heat_net:+.0f})")
+            candidates = heat_filtered
+
     # ── Primary conviction gate — enforce before research graph ──────────────
     # Catches scores that never met the threshold regardless of research outcome.
     # Also prevents research exceptions from bypassing the gate (see below).

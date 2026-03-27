@@ -84,6 +84,58 @@ def check_correlated_group_cap(
     return True, ""
 
 
+# ── Portfolio heat score ───────────────────────────────────────────────────────
+HEAT_WARM_THRESHOLD = 400   # net beta-weighted delta above this = warm
+HEAT_HOT_THRESHOLD  = 800   # net beta-weighted delta above this = hot (gate fires)
+
+
+def portfolio_heat(
+    open_trades: list,
+    assumed_delta: float = 0.35,
+    beta_map: dict | None = None,
+) -> tuple:
+    """
+    Compute net beta-weighted delta exposure across all open positions.
+
+    Each contract represents 100 shares. Calls have positive delta, puts negative.
+    Beta adjusts for each ticker's sensitivity relative to SPY (defaults to 1.0).
+
+    Args:
+        open_trades: list of open trade dicts from PerformanceTracker.get_open_trades()
+        assumed_delta: delta to use when not available from trade record (default 0.35)
+        beta_map: ticker → beta vs SPY (1.0 assumed if not provided)
+
+    Returns:
+        (net_beta_weighted_delta, heat_level)
+        heat_level: "cool" | "warm" | "hot"
+    """
+    if not open_trades:
+        return 0.0, "cool"
+
+    if beta_map is None:
+        beta_map = {}
+
+    net = 0.0
+    for t in open_trades:
+        action = t.get("action", "")
+        contracts = int(t.get("contracts", 0) or 0)
+        ticker = t.get("ticker", "")
+        beta = float(beta_map.get(ticker, 1.0))
+        direction_sign = 1 if action == "buy_call" else -1
+        net += direction_sign * assumed_delta * contracts * 100 * beta
+
+    net = round(net, 2)
+    abs_net = abs(net)
+    if abs_net >= HEAT_HOT_THRESHOLD:
+        level = "hot"
+    elif abs_net >= HEAT_WARM_THRESHOLD:
+        level = "warm"
+    else:
+        level = "cool"
+
+    return net, level
+
+
 # ── Adaptive risk params (written by PerformanceTracker.run_eod_learning) ─────
 import os as _os
 _RISK_PARAMS_FILE = _os.path.join(
