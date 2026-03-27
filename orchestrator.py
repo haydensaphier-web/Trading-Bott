@@ -16,6 +16,8 @@ LLM is no longer in the trade path. MetaAnalystAgent runs nightly separately.
 """
 
 import asyncio
+import json as _json
+import os
 from datetime import date
 from typing import Optional
 
@@ -267,6 +269,16 @@ class Orchestrator:
             if full_sig:
                 result.quant_signals[ticker] = full_sig
 
+        # B4: log all gate-pass events for direction accuracy tracking
+        signal_log_entries = []
+        for dec, sig in candidates:
+            if sig and hasattr(sig, "direction") and sig.direction in ("buy_call", "buy_put"):
+                signal_log_entries.append(
+                    _build_signal_log_entry(sig, scan_time=scan_time, regime=regime)
+                )
+        if signal_log_entries:
+            _append_signal_log(signal_log_entries)
+
         if not candidates:
             logger.info("[Orchestrator] No tradeable signals this scan.")
             return result
@@ -471,3 +483,49 @@ def _empty_chain():
     """Return an empty DataFrame compatible with QuantSignalAgent.run()."""
     import pandas as pd
     return pd.DataFrame()
+
+
+# ── B4: Signal log (direction accuracy tracking) ──────────────────────────────
+
+_SIGNAL_LOG_PATH = os.path.join(os.path.dirname(__file__), "performance", "signal_log.json")
+_MAX_SIGNAL_LOG_ENTRIES = 5000
+
+
+def _build_signal_log_entry(signal, scan_time: str, regime: str) -> dict:
+    """Build a signal log entry for direction accuracy tracking (B4)."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    return {
+        "ticker":       signal.ticker,
+        "direction":    signal.direction,
+        "logged_at":    datetime.now(ZoneInfo("America/New_York")).isoformat(),
+        "scan_time":    scan_time,
+        "regime":       regime,
+        "signal_score": signal.signal_score,
+        "iv_rv_ratio":  signal.iv_rv_ratio,
+        "adx":          signal.adx,
+        "roc_5d":       signal.roc_5d,
+        "volume_ratio": getattr(signal, "volume_ratio", None),
+        "outcome_checked": False,
+        "underlying_move_5d": None,
+        "direction_correct": None,
+    }
+
+
+def _append_signal_log(entries: list[dict]) -> None:
+    """Append gate-pass events to signal_log.json (capped at MAX entries)."""
+    try:
+        try:
+            with open(_SIGNAL_LOG_PATH) as f:
+                existing = _json.load(f)
+        except Exception:
+            existing = []
+        existing.extend(entries)
+        existing = existing[-_MAX_SIGNAL_LOG_ENTRIES:]
+        tmp = _SIGNAL_LOG_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            _json.dump(existing, f, indent=2, default=str)
+        import os as _os
+        _os.replace(tmp, _SIGNAL_LOG_PATH)
+    except Exception:
+        pass  # signal log is non-critical — never crash the scan

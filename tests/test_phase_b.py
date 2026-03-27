@@ -124,3 +124,17 @@ def test_governance_defer_format():
                            reason="insufficient data", days_needed=7)
     assert d.days_needed == 7
     assert d.action == "defer"
+
+
+def test_signal_log_entry_format():
+    """Signal log entries must have required fields."""
+    from orchestrator import _build_signal_log_entry
+    from agents.quant_signal import QuantSignal
+    qs = QuantSignal(ticker="XLF", direction="buy_put", skip_reason="",
+                     adx=29.0, iv_rv_ratio=0.88, roc_5d=-1.3, signal_score=5)
+    entry = _build_signal_log_entry(qs, scan_time="09:45", regime="normal")
+    assert entry["ticker"] == "XLF"
+    assert entry["direction"] == "buy_put"
+    assert entry["signal_score"] == 5
+    assert "logged_at" in entry
+    assert entry["regime"] == "normal"
