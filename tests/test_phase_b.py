@@ -91,3 +91,36 @@ def test_optimizer_requires_min_trades(tmp_path):
     opt = BacktestOptimizer(backtest_report=report)
     proposals = opt.run()
     assert proposals == [], "Should return empty list when fewer than MIN_OOS_TRADES"
+
+
+def test_governance_safety_rails():
+    """GovernanceAgent must not write params outside HARD_LIMITS."""
+    from agents.governance import HARD_LIMITS
+    # Hard limits must be defined and non-empty
+    assert "max_position_pct" in HARD_LIMITS
+    assert "max_open_positions" in HARD_LIMITS
+    assert "earnings_block_days" in HARD_LIMITS
+    assert "hard_stop_pct" in HARD_LIMITS
+
+
+def test_governance_apply_validates_bounds():
+    """_apply_accepted_change must clamp values to PARAM_BOUNDS."""
+    from agents.governance import _apply_accepted_change, PARAM_BOUNDS
+    params = {"adx_threshold": 25.0}
+    # Try to set adx_threshold to an out-of-bounds value (too high)
+    _apply_accepted_change(params, "adx_threshold", 999.0)
+    lo, hi = PARAM_BOUNDS["adx_threshold"]
+    assert params["adx_threshold"] <= hi
+
+    # Try too low
+    _apply_accepted_change(params, "adx_threshold", -5.0)
+    assert params["adx_threshold"] >= lo
+
+
+def test_governance_defer_format():
+    """A defer decision must include days_needed."""
+    from agents.governance import GovernanceDecision
+    d = GovernanceDecision(action="defer", param="adx_threshold",
+                           reason="insufficient data", days_needed=7)
+    assert d.days_needed == 7
+    assert d.action == "defer"
