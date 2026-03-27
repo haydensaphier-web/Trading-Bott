@@ -33,7 +33,7 @@ ET = ZoneInfo("America/New_York")
 _REPORT_PATH = os.path.join(_ROOT, "performance", "backtest_report.json")
 
 
-def _result_to_report(results: list[WalkForwardResult], tickers: list[str]) -> dict:
+def _result_to_report(results: list[WalkForwardResult], tickers: list[str], months: int = 6) -> dict:
     """Serialize a list of WalkForwardResult (one per ticker) to a JSON-safe report dict."""
     # Flatten all OOS trades across all tickers
     all_trades = [
@@ -69,9 +69,8 @@ def _result_to_report(results: list[WalkForwardResult], tickers: list[str]) -> d
     if len(all_trades) >= 2:
         import statistics
         pnls = [t.option_pnl_pct for t in all_trades]
-        mean_pnl = sum(pnls) / len(pnls)
         stdev_pnl = statistics.stdev(pnls)
-        sharpe = (mean_pnl / stdev_pnl * (52 ** 0.5)) if stdev_pnl > 0 else 0.0
+        sharpe = ((sum(pnls) / len(pnls)) / stdev_pnl * (52 ** 0.5)) if stdev_pnl > 0 else 0.0
     else:
         sharpe = 0.0
 
@@ -81,7 +80,7 @@ def _result_to_report(results: list[WalkForwardResult], tickers: list[str]) -> d
     return {
         "generated_at": datetime.now(ET).isoformat(),
         "tickers": tickers,
-        "lookback_months": 6,
+        "lookback_months": months,
         "total_oos_trades": len(all_trades),
         "oos_win_rate": round(oos_win_rate, 4),
         "oos_expectancy": round(oos_expectancy, 4),
@@ -123,7 +122,7 @@ def run(tickers: list[str] | None = None, months: int = 6, spy_trend: str = "bul
     results = bt.run(tickers=tickers, lookback_months=months)
     bt.print_summary(results)
 
-    report = _result_to_report(results, tickers)
+    report = _result_to_report(results, tickers, months)
     tmp = _REPORT_PATH + ".tmp"
     with open(tmp, "w") as f:
         json.dump(report, f, indent=2, default=str)
