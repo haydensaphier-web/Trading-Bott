@@ -45,6 +45,11 @@ _tracker = PerformanceTracker()
 # Ticker cooldown — no re-entry on a ticker that lost today
 _ticker_cooldown: dict[str, str] = {}  # ticker -> date when it was cooled down
 
+# Accelerated stop state — tracks consecutive below-threshold checks per symbol
+_at_risk_hit: dict[str, int] = {}
+_ACCEL_STOP_THRESHOLD = -0.08   # 8% down triggers monitoring
+_ACCEL_STOP_CONFIRM   = 2       # 2 consecutive 2-min checks → fire soft stop
+
 # Pre-market context — built at 9:15, injected into all market-hours scans
 _premarket_cache: dict = {"date": None, "context": None}
 
@@ -753,6 +758,74 @@ async def hard_stop_monitor(dry_run: bool = False):
             logger.error(f"[HardStop] Error checking {pos.symbol}: {e}")
 
 
+async def accelerated_stop_monitor(dry_run: bool = False):
+    """
+    Every 2 minutes — fire a soft stop on positions confirmed in freefall.
+
+    A position must be down > _ACCEL_STOP_THRESHOLD on TWO consecutive 2-min
+    checks before the stop fires. Single-check protection prevents reacting to
+    momentary bid/ask blips. This catches the -8% to -35% range that the
+    15-min SL/TP monitor is too slow to catch and the hard stop won't yet fire.
+    """
+    global _at_risk_hit
+    if not dry_run and not await asyncio.to_thread(market_is_open):
+        return
+
+    alpaca = AlpacaClient()
+    positions = alpaca.get_open_positions()
+    if not positions:
+        _at_risk_hit.clear()
+        return
+
+    from performance.entry_context import EntryContextStore
+    _entry_store = EntryContextStore()
+
+    current_symbols = {pos.symbol for pos in positions}
+    # Evict stale entries for positions that were closed by other monitors
+    for stale in [s for s in list(_at_risk_hit) if s not in current_symbols]:
+        del _at_risk_hit[stale]
+
+    for pos in positions:
+        try:
+            pnl_pct = float(pos.unrealized_plpc)
+            symbol = pos.symbol
+
+            if pnl_pct <= _ACCEL_STOP_THRESHOLD:
+                _at_risk_hit[symbol] = _at_risk_hit.get(symbol, 0) + 1
+                logger.info(
+                    f"[AccelStop] {symbol}: P&L={pnl_pct:+.1%} "
+                    f"≤ {_ACCEL_STOP_THRESHOLD:.0%} "
+                    f"(hit {_at_risk_hit[symbol]}/{_ACCEL_STOP_CONFIRM})"
+                )
+                if _at_risk_hit[symbol] >= _ACCEL_STOP_CONFIRM:
+                    logger.warning(
+                        f"[AccelStop] {symbol}: Confirmed freefall — "
+                        f"{_at_risk_hit[symbol]} consecutive hits at {pnl_pct:+.1%} — closing"
+                    )
+                    if not dry_run:
+                        alpaca.close_position(symbol)
+                        _tracker.record_close(
+                            symbol, pnl_pct, "accel_stop",
+                            close_stock_price=_underlying_price(symbol),
+                        )
+                        _entry_store.remove(symbol)
+                        # Cooldown: block same ticker re-entry today
+                        i = 0
+                        while i < len(symbol) and symbol[i].isalpha():
+                            i += 1
+                        from datetime import date as _date_accel
+                        _ticker_cooldown[symbol[:i]] = _date_accel.today().isoformat()
+                    del _at_risk_hit[symbol]
+            else:
+                # Position recovered above threshold — reset counter
+                if symbol in _at_risk_hit:
+                    logger.info(f"[AccelStop] {symbol}: Recovered to {pnl_pct:+.1%} — resetting hit counter")
+                    del _at_risk_hit[symbol]
+
+        except Exception as e:
+            logger.error(f"[AccelStop] Error checking {pos.symbol}: {e}")
+
+
 async def sl_tp_monitor(dry_run: bool = False):
     """Every 15 min — thesis-based SL/TP via SmartPositionMonitor."""
     if not dry_run and not await asyncio.to_thread(market_is_open):
@@ -956,6 +1029,19 @@ async def run_scheduler(dry_run: bool = False):
         kwargs={"dry_run": dry_run},
         id="hard_stop_monitor",
         name="Hard Stop Monitor (every 60s)",
+    )
+
+    # Accelerated stop: every 2 minutes — catches freefall positions in the
+    # -8% to -35% range that the 15-min monitor misses
+    scheduler.add_job(
+        accelerated_stop_monitor,
+        trigger="cron",
+        day_of_week="mon-fri",
+        hour="9-15",
+        minute="*/2",
+        kwargs={"dry_run": dry_run},
+        id="accel_stop_monitor",
+        name="Accelerated Stop Monitor (every 2 min)",
     )
 
     # Full SL/TP cycle every 15 minutes — momentum-aware, DTE-sensitive
