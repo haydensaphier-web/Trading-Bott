@@ -1857,6 +1857,60 @@ def _fmt_ts(ts: str | None) -> str:
         return str(ts)[:16]
 
 
+# ── C5: Phase C analytical dashboard endpoints ─────────────────────────────────
+
+@app.route("/api/governance-log")
+def governance_log():
+    """Return last 50 governance decisions."""
+    if not _logged_in():
+        return {"error": "unauthorized"}, 401
+    path = os.path.join(os.path.dirname(__file__), "..", "performance", "governance_log.json")
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return json.dumps(list(reversed(data[-50:])), default=str), 200, {"Content-Type": "application/json"}
+    except Exception:
+        return json.dumps([]), 200, {"Content-Type": "application/json"}
+
+
+@app.route("/api/portfolio-heat")
+def portfolio_heat_api():
+    """Return current portfolio heat score."""
+    if not _logged_in():
+        return {"error": "unauthorized"}, 401
+    try:
+        from performance.tracker import PerformanceTracker
+        from agents.risk_manager import portfolio_heat
+        tracker = PerformanceTracker()
+        open_trades = tracker.get_open_trades()
+        net_delta, level = portfolio_heat(open_trades)
+        return json.dumps({"net_delta": net_delta, "level": level, "open_count": len(open_trades)}), 200, {"Content-Type": "application/json"}
+    except Exception as e:
+        return json.dumps({"error": str(e), "net_delta": 0.0, "level": "unknown"}), 200, {"Content-Type": "application/json"}
+
+
+@app.route("/api/signal-log-summary")
+def signal_log_summary():
+    """Return direction accuracy from signal log."""
+    if not _logged_in():
+        return {"error": "unauthorized"}, 401
+    path = os.path.join(os.path.dirname(__file__), "..", "performance", "signal_log.json")
+    try:
+        with open(path) as f:
+            entries = json.load(f)
+        checked = [e for e in entries if e.get("outcome_checked")]
+        if not checked:
+            return json.dumps({"checked": 0, "direction_accuracy": None}), 200, {"Content-Type": "application/json"}
+        correct = sum(1 for e in checked if e.get("direction_correct"))
+        return json.dumps({
+            "checked": len(checked),
+            "direction_accuracy": round(correct / len(checked), 4),
+            "recent_30": len(checked[-30:]),
+        }), 200, {"Content-Type": "application/json"}
+    except Exception:
+        return json.dumps({"checked": 0, "direction_accuracy": None}), 200, {"Content-Type": "application/json"}
+
+
 # ── Entry point ────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
