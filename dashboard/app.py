@@ -1691,6 +1691,65 @@ def _render_analysis_dropdown(
   {greeks_html}
 </div>"""
 
+    # ── TabPFN shadow prediction section ─────────────────────────────────────
+    tabpfn_section = ""
+    tabpfn_skipped = signals.get("tabpfn_skipped")
+    tabpfn_1d_prob  = signals.get("tabpfn_1d_dir_prob")
+    tabpfn_1d_ret   = signals.get("tabpfn_1d_return_est")
+    tabpfn_5d_prob  = signals.get("tabpfn_5d_dir_prob")
+    tabpfn_5d_ret   = signals.get("tabpfn_5d_return_est")
+    tabpfn_n_train  = signals.get("tabpfn_n_train", 0)
+    tabpfn_reason   = signals.get("tabpfn_skip_reason", "")
+
+    if tabpfn_skipped is not None:  # only show if TabPFN ran (even if skipped)
+        if tabpfn_skipped:
+            tabpfn_section = f"""<div class="agent-section">
+  <div class="agent-section-hdr" style="color:{C['muted']};">
+    <span class="agent-section-name">TABPFN SHADOW</span>
+    <span class="agent-section-badge" style="color:{C['muted']};border-color:{C['muted']};background:{C['muted']}22;">SKIPPED</span>
+  </div>
+  <div style="font-size:11px;color:{C['muted']};margin-top:6px;">{tabpfn_reason or 'prediction unavailable'}</div>
+</div>"""
+        elif tabpfn_1d_prob is not None:
+            def _prob_bar(prob, label):
+                pct = int(prob * 100)
+                color = C["green"] if prob >= 0.6 else C["red"] if prob <= 0.4 else C["yellow"]
+                return f"""<div style="margin-top:8px;">
+  <div style="display:flex;justify-content:space-between;font-size:10px;color:{C['muted']};margin-bottom:3px;">
+    <span>{label} direction prob</span>
+    <span style="color:{color};font-weight:700;">{prob:.1%}</span>
+  </div>
+  <div class="score-bar"><div class="score-fill" style="width:{pct}%;background:{color};"></div></div>
+  <div style="display:flex;justify-content:space-between;color:{C['muted']};font-size:9px;margin-top:2px;">
+    <span>bearish</span><span>neutral</span><span>bullish</span>
+  </div>
+</div>"""
+
+            bar_1d = _prob_bar(tabpfn_1d_prob, "1d")
+            bar_5d = _prob_bar(tabpfn_5d_prob, "5d") if tabpfn_5d_prob is not None else ""
+
+            ret_1d_color = C["green"] if (tabpfn_1d_ret or 0) >= 0 else C["red"]
+            ret_5d_color = C["green"] if (tabpfn_5d_ret or 0) >= 0 else C["red"]
+
+            ret_row = f"""<div style="display:flex;gap:16px;margin-top:8px;font-size:11px;">
+  <div>Est 1d return: <span style="color:{ret_1d_color};font-weight:700;">{tabpfn_1d_ret:+.2f}%</span></div>
+  {'<div>Est 5d return: <span style="color:' + ret_5d_color + ';font-weight:700;">' + f"{tabpfn_5d_ret:+.2f}%" + '</span></div>' if tabpfn_5d_ret is not None else ''}
+</div>"""
+
+            shadow_label = C["purple"]
+            tabpfn_section = f"""<div class="agent-section">
+  <div class="agent-section-hdr" style="color:{shadow_label};">
+    <span class="agent-section-name">TABPFN SHADOW</span>
+    <span class="agent-section-badge" style="color:{shadow_label};border-color:{shadow_label};background:{shadow_label}22;">SHADOW ONLY</span>
+  </div>
+  <div style="font-size:10px;color:{C['muted']};margin-top:4px;">
+    Trained on {tabpfn_n_train} historical days · read-only · zero trade impact
+  </div>
+  {bar_1d}
+  {bar_5d}
+  {ret_row}
+</div>"""
+
     # ── Score summary + orchestrator reasoning ────────────────────────────────
     summary_html = ""
     if summary:
@@ -1708,6 +1767,7 @@ def _render_analysis_dropdown(
     {sent_section}
     {llm_section}
     {opts_section}
+    {tabpfn_section}
     {summary_html}
     {reasoning_html}
   </div>
@@ -1909,6 +1969,27 @@ def signal_log_summary():
         }), 200, {"Content-Type": "application/json"}
     except Exception:
         return json.dumps({"checked": 0, "direction_accuracy": None}), 200, {"Content-Type": "application/json"}
+
+
+@app.route("/api/tabpfn-stats")
+def tabpfn_stats_api():
+    """Return TabPFN nightly walk-forward accuracy stats."""
+    if not _logged_in():
+        return {"error": "unauthorized"}, 401
+    path = os.path.join(os.path.dirname(__file__), "..", "performance", "tabpfn_stats.json")
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return json.dumps(data, default=str), 200, {"Content-Type": "application/json"}
+    except Exception:
+        return json.dumps({
+            "dir_accuracy_1d": None,
+            "dir_accuracy_5d": None,
+            "mae_1d": None,
+            "mae_5d": None,
+            "n_evaluated": 0,
+            "last_run": None,
+        }), 200, {"Content-Type": "application/json"}
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────

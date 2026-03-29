@@ -774,13 +774,18 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False):
                 f"cost=${result.total_cost} | score={result.score:.1f}"
             )
             if not dry_run:
+                # Merge TabPFN shadow predictions into signals (read-only, no trading impact)
+                trade_signals = dict(decision.signals) if decision.signals else {}
+                tabpfn_pred = scan_result.tabpfn_predictions.get(result.ticker)
+                if tabpfn_pred:
+                    trade_signals.update(tabpfn_pred)
                 _tracker.record_open(
                     ticker=result.ticker,
                     action=result.action,
                     option_symbol=result.option_symbol,
                     contracts=result.contracts,
                     premium=result.premium_per_contract or 0.0,
-                    signals=decision.signals,
+                    signals=trade_signals,
                     bull_bear_score=decision.bull_bear_score,
                     quant_signal=scan_result.quant_signals.get(result.ticker),
                 )
@@ -1114,6 +1119,13 @@ async def eod_monitor(dry_run: bool = False):
 
     # Run EOD learning — deterministic optimizer + LLM quant analyst
     risk_params = _tracker.run_eod_learning()
+
+    # Run TabPFN nightly walk-forward backtest (non-blocking, shadow only)
+    try:
+        from performance.tabpfn_backtest import run_backtest as _tabpfn_backtest
+        await asyncio.to_thread(_tabpfn_backtest)
+    except Exception as _tabpfn_err:
+        logger.debug(f"[Main] TabPFN backtest skipped: {_tabpfn_err}")
     logger.info(
         f"[Main] EOD learning applied — "
         f"BE={risk_params.get('breakeven_threshold', 0):.0%} "

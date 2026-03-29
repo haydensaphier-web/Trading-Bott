@@ -44,6 +44,7 @@ class ScanResult:
         self.execution_results: list[ExecutionResult] = []
         self.signals: dict[str, QuantSignal] = {}    # ticker → QuantSignal
         self.quant_signals: dict[str, QuantSignal] = {}  # A3: full QuantSignal for trade record enrichment
+        self.tabpfn_predictions: dict[str, dict] = {}    # ticker → TabPFN prediction dict (shadow)
         self.skipped: list[dict] = []                # [{ticker, reason}]
         self.placed: int = 0
         self.scan_time: str = ""
@@ -95,6 +96,7 @@ class Orchestrator:
         self._earnings_cache: dict = {}    # ticker → days_to_earnings, refreshed daily
         self._earnings_cache_date: str = ""
         self._full_signal_cache: dict[str, QuantSignal] = {}  # A3: full QuantSignal per ticker
+        self._ohlcv_cache: dict = {}       # TabPFN: reuse bars fetched in analyze_ticker
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -116,6 +118,7 @@ class Orchestrator:
         # Fetch OHLCV (400 calendar days → ~280 trading bars, required for valid EMA200)
         try:
             ohlcv = await asyncio.to_thread(self._market_data.get_ohlcv, ticker, 400)
+            self._ohlcv_cache[ticker] = ohlcv  # TabPFN reuse
         except Exception as e:
             logger.warning(f"[Orchestrator] {ticker}: OHLCV fetch failed — {e}")
             decision = TradeDecision(action="skip", ticker=ticker,
@@ -290,6 +293,9 @@ class Orchestrator:
             logger.info("[Orchestrator] No tradeable signals this scan.")
             return result
 
+        # ── TabPFN shadow predictions (non-blocking, 10s timeout) ──────────────
+        await self._run_tabpfn_predictions(candidates, result, scan_time)
+
         # Sector concentration guard (max MAX_SECTOR_POSITIONS per sector)
         candidates = self._apply_sector_cap(candidates)
 
@@ -453,6 +459,77 @@ class Orchestrator:
             regime=sigs.get("regime", "normal"),
         )
         return qs
+
+    async def _run_tabpfn_predictions(
+        self,
+        candidates: list,
+        result: "ScanResult",
+        scan_time: str,
+    ) -> None:
+        """
+        Run TabPFNPredictorAgent concurrently for all gate-pass candidates.
+        Results are stored in result.tabpfn_predictions[ticker].
+        Any failure → skipped dict, scan continues unchanged.
+        """
+        try:
+            from agents.tabpfn_predictor import TabPFNPredictorAgent, TABPFN_TIMEOUT
+        except ImportError:
+            return
+
+        agent = TabPFNPredictorAgent()
+
+        # Parse scan hour from scan_time string (e.g. "09:45") or default to 10
+        scan_hour = 10
+        if scan_time and ":" in scan_time:
+            try:
+                scan_hour = int(scan_time.split(":")[0])
+            except ValueError:
+                pass
+
+        async def _predict_one(ticker: str) -> tuple[str, dict]:
+            ohlcv = self._ohlcv_cache.get(ticker)
+            try:
+                pred = await asyncio.wait_for(
+                    agent.predict(ticker, ohlcv, scan_hour=scan_hour),
+                    timeout=TABPFN_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                pred = {
+                    "tabpfn_skipped": True,
+                    "tabpfn_skip_reason": "timeout",
+                    "tabpfn_1d_dir_prob": None,
+                    "tabpfn_1d_return_est": None,
+                    "tabpfn_5d_dir_prob": None,
+                    "tabpfn_5d_return_est": None,
+                    "tabpfn_n_train": 0,
+                }
+            except Exception as e:
+                pred = {
+                    "tabpfn_skipped": True,
+                    "tabpfn_skip_reason": str(e),
+                    "tabpfn_1d_dir_prob": None,
+                    "tabpfn_1d_return_est": None,
+                    "tabpfn_5d_dir_prob": None,
+                    "tabpfn_5d_return_est": None,
+                    "tabpfn_n_train": 0,
+                }
+            return ticker, pred
+
+        tickers = [dec.ticker for dec, _ in candidates]
+        tasks = [_predict_one(t) for t in tickers]
+        preds = await asyncio.gather(*tasks, return_exceptions=True)
+
+        for item in preds:
+            if isinstance(item, Exception):
+                continue
+            ticker, pred = item
+            result.tabpfn_predictions[ticker] = pred
+            if not pred.get("tabpfn_skipped"):
+                logger.debug(
+                    f"[TabPFN] {ticker}: "
+                    f"1d={pred.get('tabpfn_1d_dir_prob', 'n/a'):.3f} "
+                    f"5d={pred.get('tabpfn_5d_dir_prob', 'n/a')}"
+                )
 
     def _apply_sector_cap(
         self, candidates: list[tuple[TradeDecision, QuantSignal]]
