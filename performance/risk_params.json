@@ -14,11 +14,11 @@
     "3": -0.2,
     "5": -0.25
   },
-  "last_updated": "2026-03-26",
+  "last_updated": "2026-03-30",
   "learning_notes": [
-    "Breakeven raised 8% -> 8%: stop-wins avg 3.1% (too small), max 4.9%",
-    "Stop tightened -8% -> -3%: avg loss -28.6% gaps through stop",
-    "Trail trigger lowered 25% -> 30%: median win only 4.8%",
+    "Breakeven raised 11% -> 8%: stop-wins avg 3.1% (too small), max 4.9%",
+    "Stop tightened -10% -> -5%: avg loss -28.6% gaps through stop",
+    "Trail trigger lowered 30% -> 30%: median win only 4.8%",
     "CRITICAL: Loss/win asymmetry \u2014 avg loss 28.6% vs avg win 6.7% (4.3x). Tightening stops and raising breakeven.",
     "[StatAnalysis] Strategy grade: F | 4 signals",
     "[StatAnalysis] CRITICAL: Win rate is significantly BELOW 50% \u2014 strategy is losing money systematically.",
@@ -41,7 +41,7 @@
   "llm_top_issues": [],
   "llm_recommended_focus": "",
   "vix_entry_gate_enabled": true,
-  "vix_entry_gate_threshold": 22.0,
+  "vix_entry_gate_threshold": 30.0,
   "feature_flags": {
     "vix_entry_gate": true,
     "vix_term_structure_score": false,
