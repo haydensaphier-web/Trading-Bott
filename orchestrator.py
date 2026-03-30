@@ -585,14 +585,28 @@ def _build_signal_log_entry(signal, scan_time: str, regime: str) -> dict:
         "logged_at":    datetime.now(ZoneInfo("America/New_York")).isoformat(),
         "scan_time":    scan_time,
         "regime":       regime,
+        # Gate A/B/C metrics
         "signal_score": signal.signal_score,
         "iv_rv_ratio":  signal.iv_rv_ratio,
         "adx":          signal.adx,
         "roc_5d":       signal.roc_5d,
         "volume_ratio": getattr(signal, "volume_ratio", None),
-        "outcome_checked": False,
-        "underlying_move_5d": None,
-        "direction_correct": None,
+        # Gate D factor booleans (logged for post-hoc correlation analysis)
+        "adx_rising":           signal.adx_rising,
+        "ema_stack_aligned":    signal.ema_stack_aligned,
+        "macd_accelerating":    signal.macd_accelerating,
+        "rsi_divergence":       signal.rsi_divergence,
+        "breakout_52w":         signal.breakout_52w,
+        "bb_squeeze_fired":     signal.bb_squeeze_fired,
+        "unusual_options_flow": signal.unusual_options_flow,
+        "pc_oi_squeeze":        signal.pc_oi_squeeze,
+        "sector_etf_aligned":   signal.sector_etf_aligned,
+        "rs_divergence":        signal.rs_divergence,
+        "hv_low_rank":          signal.hv_low_rank,
+        # Outcome (filled in retroactively by tracker after 5 days)
+        "outcome_checked":      False,
+        "underlying_move_5d":   None,
+        "direction_correct":    None,
     }
 
 

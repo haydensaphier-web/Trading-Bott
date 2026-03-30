@@ -278,3 +278,48 @@ def test_gate_d_skip_reason_not_set_when_score_zero():
     assert sig.direction == "buy_put"
     assert "Signal score" not in sig.skip_reason
     assert sig.signal_score_gate is True
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Task 2 — Signal log enriched with Gate D factor booleans
+# ──────────────────────────────────────────────────────────────────────────────
+
+def test_signal_log_entry_contains_gate_d_factors():
+    """_build_signal_log_entry must include all Gate D factor booleans."""
+    from agents.quant_signal import QuantSignal
+    from orchestrator import _build_signal_log_entry
+
+    sig = QuantSignal(
+        ticker="META",
+        direction="buy_put",
+        skip_reason="",
+        volatility_gate=True,
+        trend_gate=True,
+        momentum_gate=True,
+        signal_score=2,
+        signal_score_gate=True,
+        adx_rising=True,
+        ema_stack_aligned=True,
+        macd_accelerating=False,
+        rsi_divergence=False,
+        breakout_52w=False,
+        bb_squeeze_fired=False,
+        unusual_options_flow=False,
+        pc_oi_squeeze=False,
+        sector_etf_aligned=False,
+        rs_divergence=False,
+        hv_low_rank=False,
+    )
+    entry = _build_signal_log_entry(sig, scan_time="09:45", regime="elevated")
+
+    assert entry["adx_rising"] is True
+    assert entry["ema_stack_aligned"] is True
+    assert entry["macd_accelerating"] is False
+    assert entry["rsi_divergence"] is False
+    assert entry["breakout_52w"] is False
+    assert entry["bb_squeeze_fired"] is False
+    assert entry["unusual_options_flow"] is False
+    assert entry["pc_oi_squeeze"] is False
+    assert entry["sector_etf_aligned"] is False
+    assert entry["rs_divergence"] is False
+    assert entry["hv_low_rank"] is False
