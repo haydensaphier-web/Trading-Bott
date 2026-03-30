@@ -20,8 +20,8 @@ class Config:
     # Options-specific
     MIN_DTE: int = 10            # raised from 5 — theta destroys short-DTE options before thesis plays out
     MAX_DTE: int = 30
-    MAX_OPEN_POSITIONS: int = 5  # tightened from 10 — reduces correlation risk
-    MAX_SECTOR_POSITIONS: int = 2  # max positions in same sector at once
+    MAX_OPEN_POSITIONS: int = 10  # paper trading — maximise learning data
+    MAX_SECTOR_POSITIONS: int = 3  # max positions in same sector at once
 
     # Quant signal gate defaults — overridden at runtime by statistical_engine learned values in risk_params.json
     IV_RV_THRESHOLD: float = 1.20    # max IV/RV ratio — above = buying expensive vol, skip

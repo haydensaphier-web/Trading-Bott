@@ -323,3 +323,16 @@ def test_signal_log_entry_contains_gate_d_factors():
     assert entry["sector_etf_aligned"] is False
     assert entry["rs_divergence"] is False
     assert entry["hv_low_rank"] is False
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Task 3 — Position & sector limits raised for paper trading data collection
+# ──────────────────────────────────────────────────────────────────────────────
+
+def test_max_open_positions_is_ten():
+    from config import config
+    assert config.MAX_OPEN_POSITIONS == 10
+
+def test_max_sector_positions_is_three():
+    from config import config
+    assert config.MAX_SECTOR_POSITIONS == 3
