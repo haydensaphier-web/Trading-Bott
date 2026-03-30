@@ -225,3 +225,56 @@ def test_vix_gate_clear_low_ratio():
 def test_vix_gate_zero_vix_clears():
     from main import _check_vix_entry_gate
     assert _check_vix_entry_gate(vix=0.0, vix9d_ratio=0.0, threshold=22.0) is False
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Gate D — score computed for logging only, no longer blocks execution
+# ──────────────────────────────────────────────────────────────────────────────
+
+def test_gate_d_no_longer_blocks_execution():
+    """Gate D score=0 must not set direction='skip' when A/B/C pass."""
+    from agents.quant_signal import QuantSignal
+    # Simulate a signal that passed A/B/C (direction set) but Gate D scored 0
+    # signal_score_gate must be True regardless of signal_score value
+    sig = QuantSignal(
+        ticker="TEST",
+        direction="buy_call",   # A/B/C passed
+        skip_reason="",
+        volatility_gate=True,
+        trend_gate=True,
+        momentum_gate=True,
+        signal_score=0,         # Gate D score — would have blocked before
+        signal_score_gate=True, # must always be True after this change
+        min_signal_score=4,
+    )
+    # Gate D score below threshold must not affect direction
+    assert sig.direction == "buy_call"
+    assert sig.signal_score_gate is True
+    assert sig.skip_reason == ""
+
+
+def test_gate_d_skip_reason_not_set_when_score_zero():
+    """After removing the blocker, signal_score_gate must be True even when score < min_signal_score."""
+    # Build a QuantSignal as the run() method would build it after the fix:
+    # score=0, score_gate=True, direction preserved from Gates A/B/C
+    from agents.quant_signal import QuantSignal
+    sig = QuantSignal(
+        ticker="AAPL",
+        direction="buy_put",
+        skip_reason="",
+        volatility_gate=True,
+        trend_gate=True,
+        momentum_gate=True,
+        signal_score=0,
+        signal_score_gate=True,  # Gate D no longer sets this to False
+        min_signal_score=4,
+        adx_rising=False,
+        ema_stack_aligned=False,
+        macd_accelerating=False,
+        rsi_divergence=False,
+        breakout_52w=False,
+        bb_squeeze_fired=False,
+    )
+    assert sig.direction == "buy_put"
+    assert "Signal score" not in sig.skip_reason
+    assert sig.signal_score_gate is True

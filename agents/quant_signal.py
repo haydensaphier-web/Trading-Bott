@@ -915,18 +915,9 @@ class QuantSignalAgent:
                 )
                 score += ts_delta
 
-            # Apply score gate
-            if score >= min_score:
-                score_gate = True
-            else:
-                direction = "skip"
-                skip_reason = (
-                    f"Signal score={score} < {min_score} "
-                    f"(need ≥{min_score} confirming factors; "
-                    f"got: breakout={breakout_52w_v} squeeze={bb_squeeze_v} "
-                    f"macd={macd_accel_v} rsi_div={rsi_div_v} "
-                    f"sector={sector_aligned_v} orb={orb_v})"
-                )
+            # Gate D: score computed for logging only — no longer blocks execution.
+            # Factors logged to signal_log.json; correlations discovered post-hoc.
+            score_gate = True
 
         # ── Build signal ──────────────────────────────────────────────────────
         all_gates = trend_gate and volatility_gate and momentum_gate and score_gate
