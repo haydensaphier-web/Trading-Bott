@@ -83,6 +83,7 @@ class ExecutionResult(BaseModel):
     spread_pct: Optional[float] = None             # bid/ask spread as % of midpoint
     score: float = 0.0                   # trade quality score (0-100)
     limit_price: Optional[float] = None
+    order_id: Optional[str] = None
     rejection_reason: Optional[str] = None
     timestamp: datetime = Field(default_factory=lambda: datetime.now(ET))
 
@@ -304,9 +305,10 @@ class ExecutionAgent:
             return result
 
         # 4. Place order — use limit at midpoint
-        placed = self._place_order(contract["symbol"], contracts, limit_price=result.limit_price)
-        result.success = placed
-        if not placed:
+        order_id = self._place_order(contract["symbol"], contracts, limit_price=result.limit_price)
+        result.success = order_id is not None
+        result.order_id = order_id
+        if order_id is None:
             result.action = "rejected"
             result.rejection_reason = "Order submission failed — see logs"
         else:
@@ -371,9 +373,8 @@ class ExecutionAgent:
 
         positions = self._alpaca.get_open_positions()
 
-        # Hard cap: max 5 concurrent positions — reduces correlation risk and
-        # ensures no more than 15% portfolio at risk (5 × 3% per trade).
-        MAX_CONCURRENT = 5
+        # Hard cap: max open positions (from config.MAX_OPEN_POSITIONS, default 10).
+        MAX_CONCURRENT = config.MAX_OPEN_POSITIONS
         if len(positions) >= MAX_CONCURRENT:
             return False, f"Max concurrent positions reached ({len(positions)}/{MAX_CONCURRENT})"
 
@@ -532,11 +533,11 @@ class ExecutionAgent:
 
     # ── Order placement ───────────────────────────────────────────────────────
 
-    def _place_order(self, symbol: str, contracts: int, limit_price: float | None = None) -> bool:
+    def _place_order(self, symbol: str, contracts: int, limit_price: float | None = None) -> str | None:
         try:
-            self._alpaca.place_option_order(symbol=symbol, qty=contracts, side="buy",
-                                            limit_price=limit_price)
-            return True
+            order = self._alpaca.place_option_order(symbol=symbol, qty=contracts, side="buy",
+                                                    limit_price=limit_price)
+            return str(order.id)
         except Exception as e:
             logger.error(f"[ExecutionAgent] Order failed for {symbol}: {e}")
-            return False
+            return None

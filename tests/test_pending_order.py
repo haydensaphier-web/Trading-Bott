@@ -44,3 +44,32 @@ def test_get_pending_orders_returns_empty_on_error():
     client = _make_alpaca_client()
     client._client.get_orders = MagicMock(side_effect=Exception("api error"))
     assert client.get_pending_orders() == []
+
+
+# ── Task 2: ExecutionResult + _place_order ────────────────────────────────────
+
+def test_execution_result_has_order_id_field():
+    from agents.execution import ExecutionResult
+    r = ExecutionResult(ticker="XOM", action="skip", success=False)
+    assert hasattr(r, "order_id")
+    assert r.order_id is None
+
+
+def test_place_order_returns_order_id_on_success():
+    with patch("broker.alpaca_client.TradingClient"):
+        from agents.execution import ExecutionAgent
+        agent = ExecutionAgent()
+    fake_order = MagicMock()
+    fake_order.id = "order-xyz"
+    agent._alpaca.place_option_order = MagicMock(return_value=fake_order)
+    order_id = agent._place_order("XOMB260418C00115000", 2, limit_price=1.50)
+    assert order_id == "order-xyz"
+
+
+def test_place_order_returns_none_on_failure():
+    with patch("broker.alpaca_client.TradingClient"):
+        from agents.execution import ExecutionAgent
+        agent = ExecutionAgent()
+    agent._alpaca.place_option_order = MagicMock(side_effect=Exception("rejected"))
+    order_id = agent._place_order("XOMB260418C00115000", 2, limit_price=1.50)
+    assert order_id is None
