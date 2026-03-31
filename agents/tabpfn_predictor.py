@@ -253,9 +253,10 @@ def predict_ticker(
             "tabpfn_skipped":       False,
             "tabpfn_skip_reason":   None,
         }
+        five_d_str = f"{prob_5d:.3f}" if prob_5d is not None else "n/a"
         logger.debug(
             f"[TabPFN] {ticker}: 1d_prob={prob_1d:.3f} 1d_ret={ret_est_1d:.2f}% "
-            f"5d_prob={prob_5d:.3f if prob_5d else 'n/a'} n_train={n_train_1d}"
+            f"5d_prob={five_d_str} n_train={n_train_1d}"
         )
         return result
 

@@ -54,15 +54,15 @@ def regime_adjusted_delta(base_delta: float = TARGET_DELTA, regime: str = "norma
         multiplier = 0.85   # bear trend but normal vol → slightly conservative
     else:
         multiplier = 1.0    # normal bull — standard target
-    adjusted = base_delta * multiplier
+    adjusted = max(base_delta * multiplier, 0.25)  # floor at 0.25 — below this liquidity vanishes
     return round(adjusted, 3)
 MIN_PREMIUM           = 0.50   # Skip contracts priced below $0.50/share ($50/contract)
 MAX_CONTRACTS         = 10     # Hard cap regardless of portfolio size
-MIN_DTE               = 10     # Raised from 5 — theta overwhelms before thesis develops at <10 DTE
+MIN_DTE               = 5      # Reverted from 10 — allow weeklies for data collection
 MAX_DTE               = 30
-MAX_BID_ASK_SPREAD_PCT = 0.08  # Hard limit: reject if (ask-bid)/mid > 8% — no fallback to illiquid
-MIN_OPEN_INTEREST     = 500    # Raised from 200 — ensures real liquidity
-MIN_DAILY_VOLUME      = 100    # Raised from 50
+MAX_BID_ASK_SPREAD_PCT = 0.10  # Reverted from 0.08 — original spread limit
+MIN_OPEN_INTEREST     = 200    # Reverted from 500 — original liquidity floor
+MIN_DAILY_VOLUME      = 50     # Reverted from 100 — original volume floor
 
 
 class ExecutionResult(BaseModel):

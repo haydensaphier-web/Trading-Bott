@@ -640,10 +640,22 @@ class QuantSignalAgent:
             roc_10d_v = round((float(close.iloc[-1]) / float(close.iloc[-11]) - 1) * 100, 3)
 
         # Volume ratio — exclude current bar from baseline (look-ahead bias fix)
+        # Time-normalize today's partial bar: the last OHLCV bar is today's incomplete
+        # daily bar. At 12:15 PM only ~42% of the day has elapsed, so raw volume is
+        # systematically underestimated vs the 20-day full-day average.
         vol_ratio_v = None
         if "volume" in ohlcv.columns and len(ohlcv) >= 22:
             avg_vol = float(ohlcv["volume"].iloc[-21:-1].mean())
             cur_vol = float(ohlcv["volume"].iloc[-1])
+            # Scale partial-day volume to projected full-day (9:30–16:00 = 390 min)
+            if scan_time and ":" in scan_time:
+                try:
+                    h, m = map(int, scan_time.split(":"))
+                    elapsed_min = h * 60 + m - (9 * 60 + 30)
+                    if 0 < elapsed_min < 390:
+                        cur_vol = cur_vol * (390.0 / elapsed_min)
+                except (ValueError, TypeError):
+                    pass
             vol_ratio_v = round(cur_vol / avg_vol, 3) if avg_vol > 0 else None
 
         # Yang-Zhang RV

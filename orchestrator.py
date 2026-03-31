@@ -158,7 +158,7 @@ class Orchestrator:
             spy_trend=self._spy_ema200_trend,
             regime=regime,
             sector=self._sector_label,
-            scan_time="",
+            scan_time=self.scan_time,
             risk_params=risk_params,
             sector_etf_ohlcv=sector_etf_ohlcv,
             intraday_bars=intraday,
@@ -253,6 +253,7 @@ class Orchestrator:
         await asyncio.to_thread(self._prefetch_earnings, tickers)
 
         # Analyze all tickers concurrently
+        self.scan_time = scan_time  # make available to analyze_ticker for volume time-normalization
         tasks = [self.analyze_ticker(t, regime=regime) for t in tickers]
         decisions = await asyncio.gather(*tasks, return_exceptions=True)
 

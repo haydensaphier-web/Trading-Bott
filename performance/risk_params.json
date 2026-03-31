@@ -40,6 +40,8 @@
   "llm_analyst_verdict": "",
   "llm_top_issues": [],
   "llm_recommended_focus": "",
+  "iv_rv_threshold": 1.5,
+  "adx_threshold": 22.0,
   "vix_entry_gate_enabled": true,
   "vix_entry_gate_threshold": 30.0,
   "feature_flags": {
