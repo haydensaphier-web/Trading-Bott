@@ -433,6 +433,9 @@ class Orchestrator:
 
     def _get_cached_signal(self, ticker: str) -> Optional[QuantSignal]:
         """Retrieve QuantSignal from the cache entry if available."""
+        # Prefer full signal (has all fields including sector)
+        if ticker in self._full_signal_cache:
+            return self._full_signal_cache[ticker]
         entry = self._cache.get(ticker)
         if not entry:
             return None
@@ -458,6 +461,7 @@ class Orchestrator:
             iv=sigs.get("iv"),
             spy_trend=sigs.get("spy_trend", "unknown"),
             regime=sigs.get("regime", "normal"),
+            sector=TICKER_SECTOR_MAP.get(ticker),
         )
         return qs
 
