@@ -70,3 +70,30 @@ class AlpacaClient:
     def close_position(self, symbol: str):
         self._client.close_position(symbol)
         logger.info(f"Closed position: {symbol}")
+
+    def cancel_order(self, order_id: str) -> bool:
+        try:
+            self._client.cancel_order_by_id(order_id)
+            return True
+        except Exception as e:
+            logger.warning(f"[AlpacaClient] cancel_order failed for {order_id}: {e}")
+            return False
+
+    def get_pending_orders(self) -> list[dict]:
+        try:
+            from alpaca.trading.requests import GetOrdersRequest
+            from alpaca.trading.enums import QueryOrderStatus
+            orders = self._client.get_orders(
+                filter=GetOrdersRequest(status=QueryOrderStatus.OPEN)
+            )
+            return [
+                {
+                    "order_id": str(o.id),
+                    "symbol": str(o.symbol),
+                    "submitted_at": o.submitted_at,
+                }
+                for o in orders
+            ]
+        except Exception as e:
+            logger.warning(f"[AlpacaClient] get_pending_orders failed: {e}")
+            return []
