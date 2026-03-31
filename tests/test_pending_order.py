@@ -75,3 +75,132 @@ def test_place_order_returns_none_on_failure():
     agent._alpaca.place_option_order = MagicMock(side_effect=Exception("rejected"))
     order_id = agent._place_order("XOMB260418C00115000", 2, limit_price=1.50)
     assert order_id is None
+
+
+# ── Task 3: Tracker ───────────────────────────────────────────────────────────
+
+import tempfile, os, json
+
+def _make_tracker(tmp_path):
+    """Return a PerformanceTracker pointed at a temp directory.
+
+    Uses a fixture-like approach where patches persist for the lifetime of the
+    tracker instance used in the test.
+    """
+    import performance.tracker as tracker_mod
+
+    trades_file = os.path.join(tmp_path, "trades.json")
+    weights_file = os.path.join(tmp_path, "weights.json")
+    risk_file = os.path.join(tmp_path, "risk_params.json")
+
+    # Create empty initial files
+    with open(trades_file, "w") as f:
+        json.dump([], f)
+    with open(weights_file, "w") as f:
+        json.dump({"weights": {}, "history": []}, f)
+    with open(risk_file, "w") as f:
+        json.dump({}, f)
+
+    # Save originals and patch module-level constants
+    original_trades = tracker_mod.TRADES_FILE
+    original_weights = tracker_mod.WEIGHTS_FILE
+    original_risk = tracker_mod.RISK_PARAMS_FILE
+
+    tracker_mod.TRADES_FILE = trades_file
+    tracker_mod.WEIGHTS_FILE = weights_file
+    tracker_mod.RISK_PARAMS_FILE = risk_file
+
+    # Now instantiate tracker with patched paths
+    from performance.tracker import PerformanceTracker
+    t = PerformanceTracker()
+
+    # Store restoration function on the tracker instance so tests can clean up
+    def restore_paths():
+        tracker_mod.TRADES_FILE = original_trades
+        tracker_mod.WEIGHTS_FILE = original_weights
+        tracker_mod.RISK_PARAMS_FILE = original_risk
+
+    t._restore_paths = restore_paths
+
+    return t, trades_file
+
+
+def test_record_open_stores_order_id_and_submitted_at():
+    with tempfile.TemporaryDirectory() as tmp:
+        tracker, trades_file = _make_tracker(tmp)
+        try:
+            tracker.record_open(
+                ticker="XOM",
+                action="buy_call",
+                option_symbol="XOMB260418C00115000",
+                contracts=2,
+                premium=150.0,
+                signals={},
+                bull_bear_score=0.65,
+                order_id="ord-abc",
+                submitted_at="2026-03-31T13:00:00",
+            )
+            trades = json.loads(open(trades_file).read())
+            assert trades[0]["order_id"] == "ord-abc"
+            assert trades[0]["submitted_at"] == "2026-03-31T13:00:00"
+        finally:
+            tracker._restore_paths()
+
+
+def test_record_open_without_order_id_still_works():
+    with tempfile.TemporaryDirectory() as tmp:
+        tracker, trades_file = _make_tracker(tmp)
+        try:
+            tracker.record_open(
+                ticker="XOM",
+                action="buy_call",
+                option_symbol="XOMB260418C00115000",
+                contracts=2,
+                premium=150.0,
+                signals={},
+                bull_bear_score=0.65,
+            )
+            trades = json.loads(open(trades_file).read())
+            assert trades[0].get("order_id") is None
+        finally:
+            tracker._restore_paths()
+
+
+def test_get_pending_trades_returns_trades_with_order_id():
+    with tempfile.TemporaryDirectory() as tmp:
+        tracker, _ = _make_tracker(tmp)
+        try:
+            tracker.record_open(
+                ticker="XOM", action="buy_call",
+                option_symbol="XOMB260418C00115000",
+                contracts=2, premium=150.0, signals={}, bull_bear_score=0.65,
+                order_id="ord-abc", submitted_at="2026-03-31T13:00:00",
+            )
+            tracker.record_open(
+                ticker="SLB", action="buy_call",
+                option_symbol="SLBB260418C00040000",
+                contracts=1, premium=80.0, signals={}, bull_bear_score=0.60,
+                # No order_id — old-style entry
+            )
+            pending = tracker.get_pending_trades()
+            assert len(pending) == 1
+            assert pending[0]["order_id"] == "ord-abc"
+        finally:
+            tracker._restore_paths()
+
+
+def test_get_pending_trades_excludes_closed():
+    with tempfile.TemporaryDirectory() as tmp:
+        tracker, _ = _make_tracker(tmp)
+        try:
+            tracker.record_open(
+                ticker="XOM", action="buy_call",
+                option_symbol="XOMB260418C00115000",
+                contracts=2, premium=150.0, signals={}, bull_bear_score=0.65,
+                order_id="ord-abc", submitted_at="2026-03-31T13:00:00",
+            )
+            tracker.cancel_ghost_trade("XOMB260418C00115000")
+            pending = tracker.get_pending_trades()
+            assert len(pending) == 0
+        finally:
+            tracker._restore_paths()

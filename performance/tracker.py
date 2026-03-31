@@ -235,6 +235,8 @@ class PerformanceTracker:
         signals: dict,
         bull_bear_score: float,
         quant_signal=None,
+        order_id: str | None = None,
+        submitted_at: str | None = None,
     ):
         """Save a newly opened trade with its agent signals."""
         closed_count = sum(1 for t in self._trades if t["closed"])
@@ -256,6 +258,8 @@ class PerformanceTracker:
             "bull_bear_score": bull_bear_score,
             "quant":         _serialize_quant_signal(quant_signal),
             "closed":        False,
+            "order_id":      order_id,
+            "submitted_at":  submitted_at if submitted_at else datetime.now(ET).isoformat(),
             "pnl_pct":       None,
             "outcome":       None,
             "close_reason":  None,
@@ -373,23 +377,36 @@ class PerformanceTracker:
 
     def cancel_ghost_trade(self, option_symbol: str):
         """
-        Mark an open trade as cancelled (order never filled).
-        Used during startup reconciliation when tracker has an open trade
+        Mark ALL open trades for this option_symbol as cancelled (order never filled).
+        Used during startup reconciliation when tracker has open trades
         but no matching Alpaca position exists.
+        Cancels all matching entries (not just the first) to handle duplicate placements.
         """
-        trade = self._find_open_trade(option_symbol)
-        if trade is None:
+        cancelled = 0
+        for trade in self._trades:
+            if trade["option_symbol"] == option_symbol and not trade["closed"]:
+                trade.update({
+                    "closed":       True,
+                    "pnl_pct":      0.0,
+                    "outcome":      "cancelled",
+                    "close_reason": "unfilled",
+                    "close_date":   date.today().isoformat(),
+                })
+                cancelled += 1
+        if cancelled == 0:
             logger.warning(f"[Tracker] cancel_ghost_trade: no open trade for {option_symbol}")
             return
-        trade.update({
-            "closed":       True,
-            "pnl_pct":      0.0,
-            "outcome":      "cancelled",
-            "close_reason": "unfilled",
-            "close_date":   date.today().isoformat(),
-        })
         self._save_json(TRADES_FILE, self._trades)
-        logger.info(f"[Tracker] Cancelled ghost trade: {option_symbol} (order never filled)")
+        logger.info(
+            f"[Tracker] Cancelled {cancelled} ghost trade(s): {option_symbol} (order never filled)"
+        )
+
+    def get_pending_trades(self) -> list[dict]:
+        """Return open trades that have an order_id — submitted but not yet confirmed filled."""
+        return [
+            t for t in self._trades
+            if not t.get("closed") and t.get("order_id")
+        ]
 
     def get_weights(self) -> dict[str, float]:
         return self._wdata["weights"].copy()
@@ -985,6 +1002,27 @@ class PerformanceTracker:
         for t in reversed(self._trades):
             if t["ticker"] == ticker and not t["closed"]:
                 return t
+
+        # Last-resort: re-read from disk in case concurrent scan wrote a newer version.
+        # This handles the edge case where an async scan's record_open overwrote the
+        # in-memory list (e.g. via _cap_trades rewrite) before an accel_stop/hard_stop
+        # tries to record_close.
+        on_disk = self._load_json(TRADES_FILE, default=[])
+        if on_disk is not None and on_disk != self._trades:
+            logger.debug(
+                f"[Tracker] _find_open_trade: {option_symbol} not in memory "
+                f"({len(self._trades)} trades) — reloading from disk ({len(on_disk)} trades)"
+            )
+            self._trades = on_disk
+            # Retry exact match
+            for t in reversed(self._trades):
+                if t["option_symbol"] == option_symbol and not t["closed"]:
+                    return t
+            # Retry ticker match
+            for t in reversed(self._trades):
+                if t["ticker"] == ticker and not t["closed"]:
+                    return t
+
         return None
 
     def _cap_trades(self):
