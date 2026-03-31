@@ -162,6 +162,7 @@ def test_record_open_without_order_id_still_works():
             )
             trades = json.loads(open(trades_file).read())
             assert trades[0].get("order_id") is None
+            assert trades[0].get("submitted_at") is None
         finally:
             tracker._restore_paths()
 

@@ -259,7 +259,7 @@ class PerformanceTracker:
             "quant":         _serialize_quant_signal(quant_signal),
             "closed":        False,
             "order_id":      order_id,
-            "submitted_at":  submitted_at if submitted_at else datetime.now(ET).isoformat(),
+            "submitted_at":  submitted_at if submitted_at else (datetime.now(ET).isoformat() if order_id else None),
             "pnl_pct":       None,
             "outcome":       None,
             "close_reason":  None,
