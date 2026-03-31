@@ -507,6 +507,7 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False):
         regime=regime.regime,
         size_multiplier=1.0,   # sizing applied below (combined_size_mult)
         regime_obj=regime,
+        scan_time=_dt.now(ET).strftime("%H:%M"),
     )
     watchlist_decisions = scan_result.decisions
 
@@ -715,25 +716,35 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False):
                 if summary:
                     decision.reasoning += f" | Research: {summary}"
                 # Re-apply conviction gate after research weakens a score.
-                # A score weakened into the neutral zone (0.42–0.58) should not trade.
+                # Threshold loaded from risk_params so it can be tuned without code changes.
+                # Default 0.55 (vs 0.58 pre-research) — allows "proceed with reduced size"
+                # verdicts through; only blocks scores weakened deep into neutral zone.
+                import json as _rp_j4, os as _rp_o4
+                try:
+                    with open(_rp_o4.path.join(_rp_o4.path.dirname(__file__), "performance", "risk_params.json")) as _f4:
+                        _rp4 = _rp_j4.load(_f4)
+                except Exception:
+                    _rp4 = {}
+                _post_call_thr = float(_rp4.get("post_research_call_threshold", 0.55))
+                _post_put_thr  = float(_rp4.get("post_research_put_threshold",  0.45))
                 score_after = decision.bull_bear_score
-                if decision.action == "buy_call" and score_after < 0.58:
+                if decision.action == "buy_call" and score_after < _post_call_thr:
                     logger.info(
                         f"[Main] Post-research conviction gate: {decision.ticker} "
-                        f"buy_call score={score_after:.4f} < 0.58 after research — blocking"
+                        f"buy_call score={score_after:.4f} < {_post_call_thr} after research — blocking"
                     )
                     result.success = False
                     result.rejection_reason = (
-                        f"Post-research conviction gate: score={score_after:.4f} weakened below 0.58"
+                        f"Post-research conviction gate: score={score_after:.4f} weakened below {_post_call_thr}"
                     )
-                elif decision.action == "buy_put" and score_after > 0.42:
+                elif decision.action == "buy_put" and score_after > _post_put_thr:
                     logger.info(
                         f"[Main] Post-research conviction gate: {decision.ticker} "
-                        f"buy_put score={score_after:.4f} > 0.42 after research — blocking"
+                        f"buy_put score={score_after:.4f} > {_post_put_thr} after research — blocking"
                     )
                     result.success = False
                     result.rejection_reason = (
-                        f"Post-research conviction gate: score={score_after:.4f} weakened above 0.42"
+                        f"Post-research conviction gate: score={score_after:.4f} weakened above {_post_put_thr}"
                     )
                 else:
                     surviving.append((decision, result))
