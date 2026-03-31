@@ -205,3 +205,81 @@ def test_get_pending_trades_excludes_closed():
             assert len(pending) == 0
         finally:
             tracker._restore_paths()
+
+
+# ── Task 4: pending_order_monitor ────────────────────────────────────────────
+
+import asyncio
+
+def test_monitor_cancels_stale_order():
+    """Monitor should cancel orders older than timeout and clean up tracker."""
+    from unittest.mock import AsyncMock, patch as upatch
+    import main as main_mod
+
+    mock_tracker = MagicMock()
+    stale_trade = {
+        "option_symbol": "XOMB260418C00115000",
+        "order_id": "ord-stale",
+        "submitted_at": "2026-03-31T09:00:00-04:00",  # well over 5 min ago
+    }
+    mock_tracker.get_pending_trades.return_value = [stale_trade]
+
+    mock_alpaca = MagicMock()
+    mock_alpaca.cancel_order.return_value = True
+
+    # Patch the module-level singletons in main
+    with upatch.object(main_mod, "_tracker", mock_tracker), \
+         upatch.object(main_mod, "_alpaca_client", mock_alpaca, create=True):
+        asyncio.run(main_mod.pending_order_monitor(dry_run=False))
+
+    mock_alpaca.cancel_order.assert_called_once_with("ord-stale")
+    mock_tracker.cancel_ghost_trade.assert_called_once_with("XOMB260418C00115000")
+
+
+def test_monitor_skips_fresh_order():
+    """Monitor should NOT cancel orders younger than timeout."""
+    from unittest.mock import patch as upatch
+    from datetime import datetime, timezone, timedelta
+    import main as main_mod
+
+    now_et = datetime.now(timezone.utc)
+    fresh_time = (now_et - timedelta(minutes=1)).isoformat()
+
+    mock_tracker = MagicMock()
+    mock_tracker.get_pending_trades.return_value = [{
+        "option_symbol": "XOMB260418C00115000",
+        "order_id": "ord-fresh",
+        "submitted_at": fresh_time,
+    }]
+
+    mock_alpaca = MagicMock()
+
+    with upatch.object(main_mod, "_tracker", mock_tracker), \
+         upatch.object(main_mod, "_alpaca_client", mock_alpaca, create=True):
+        asyncio.run(main_mod.pending_order_monitor(dry_run=False))
+
+    mock_alpaca.cancel_order.assert_not_called()
+    mock_tracker.cancel_ghost_trade.assert_not_called()
+
+
+def test_monitor_dry_run_skips_cancel():
+    """In dry_run mode, cancel_order must NOT be called."""
+    from unittest.mock import patch as upatch
+    import main as main_mod
+
+    mock_tracker = MagicMock()
+    mock_tracker.get_pending_trades.return_value = [{
+        "option_symbol": "XOMB260418C00115000",
+        "order_id": "ord-stale",
+        "submitted_at": "2026-03-31T09:00:00-04:00",
+    }]
+
+    mock_alpaca = MagicMock()
+
+    with upatch.object(main_mod, "_tracker", mock_tracker), \
+         upatch.object(main_mod, "_alpaca_client", mock_alpaca, create=True):
+        asyncio.run(main_mod.pending_order_monitor(dry_run=True))
+
+    mock_alpaca.cancel_order.assert_not_called()
+    # ghost trade still cleaned up in dry run
+    mock_tracker.cancel_ghost_trade.assert_called_once_with("XOMB260418C00115000")
