@@ -56,14 +56,16 @@ def test_execution_result_has_order_id_field():
 
 
 def test_place_order_returns_order_id_on_success():
+    import uuid
     with patch("broker.alpaca_client.TradingClient"):
         from agents.execution import ExecutionAgent
         agent = ExecutionAgent()
     fake_order = MagicMock()
-    fake_order.id = "order-xyz"
+    fake_order.id = uuid.UUID("12345678-1234-5678-1234-567812345678")
     agent._alpaca.place_option_order = MagicMock(return_value=fake_order)
     order_id = agent._place_order("XOMB260418C00115000", 2, limit_price=1.50)
-    assert order_id == "order-xyz"
+    assert order_id == "12345678-1234-5678-1234-567812345678"
+    assert isinstance(order_id, str)
 
 
 def test_place_order_returns_none_on_failure():
