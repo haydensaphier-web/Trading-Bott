@@ -44,6 +44,7 @@
   "adx_threshold": 22.0,
   "vix_entry_gate_enabled": true,
   "vix_entry_gate_threshold": 30.0,
+  "order_cancel_timeout_minutes": 5,
   "feature_flags": {
     "vix_entry_gate": true,
     "vix_term_structure_score": false,
