@@ -426,7 +426,7 @@ async def run_premarket_analysis(dry_run: bool = False):
     )
 
 
-async def run_scan(dry_run: bool = False, opening_scan: bool = False):
+async def run_scan(dry_run: bool = False, opening_scan: bool = False, recommend_mode: bool = False, min_dte: int = 14):
     """Select hot sector, analyze tickers, place trades, email summary."""
     from datetime import datetime as _dt
     logger.info(f"[Main] run_scan fired at {_dt.now(ET).strftime('%H:%M:%S')} ET | dry_run={dry_run}")
@@ -481,6 +481,15 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False):
         logger.warning(
             f"[Main] CRISIS REGIME — trading with 15% sizing, directional bias active | {regime.reason}"
         )
+        if recommend_mode:
+            SEP = "━" * 44
+            print(f"\n{SEP}")
+            print(" BOT RECOMMENDATION")
+            print(SEP)
+            print("\nCRISIS REGIME active — no recommendations.")
+            print("SPY vol elevated, all signals suppressed.")
+            print(f"{SEP}\n")
+            return
     elif regime.backwardation_alert:
         logger.warning(
             f"[Main] VIX BACKWARDATION — term structure inverted "
@@ -799,6 +808,27 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False):
         reverse=True,
     )
     winners = candidates  # all survivors execute — buying power is the only remaining cap
+
+    # ── Recommend mode — filter by DTE, rank by conviction, print top 3, exit ──
+    if recommend_mode:
+        dte_filtered = [
+            (d, r) for d, r in winners
+            if r.dte is not None and r.dte >= min_dte
+        ]
+        dte_filtered.sort(
+            key=lambda pair: abs(pair[0].bull_bear_score - 0.50),
+            reverse=True,
+        )
+        top3 = dte_filtered[:3]
+        if not top3 and winners:
+            print(
+                f"\n{len(winners)} candidate(s) passed gates but none had contracts "
+                f"with ≥ {min_dte} DTE.\nRun with --min-dte 7 to see shorter-dated options.\n"
+            )
+        else:
+            _print_recommendations(top3, min_dte)
+        return
+
     winner_tickers = {d.ticker for d, r in winners}
     for wd, wr in winners:
         conviction = abs(wd.bull_bear_score - 0.50) * 2
@@ -1441,6 +1471,10 @@ async def main():
         bt = WalkForwardBacktester(spy_trend=args.backtest_spy_trend)
         results = bt.run(tickers=tickers, lookback_months=args.backtest_months)
         bt.print_summary(results)
+        return
+
+    if args.recommend:
+        await run_scan(dry_run=True, recommend_mode=True, min_dte=args.min_dte)
         return
 
     reconcile_open_trades()
