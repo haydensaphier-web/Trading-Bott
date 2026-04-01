@@ -803,9 +803,7 @@ class SmartPositionMonitor:
     def _parse_dte(self, occ_symbol: str) -> Optional[int]:
         """Parse DTE from OCC symbol: TICKER + YYMMDD + C/P + strike."""
         try:
-            i = 0
-            while i < len(occ_symbol) and occ_symbol[i].isalpha():
-                i += 1
+            i = len(parse_occ_ticker(occ_symbol))
             date_str = occ_symbol[i:i + 6]
             expiry = datetime.strptime(date_str, "%y%m%d").date()
             return max((expiry - date.today()).days, 0)

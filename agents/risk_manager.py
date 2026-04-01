@@ -22,9 +22,10 @@ from datetime import date, datetime
 from typing import Literal, Optional
 
 from pydantic import BaseModel
+
+from config import ET
 from utils.logger import get_logger
 from utils.options import parse_occ_ticker
-from config import ET
 
 logger = get_logger(__name__)
 
@@ -539,9 +540,7 @@ class RiskManagementAgent:
     def _parse_dte(self, occ_symbol: str) -> Optional[int]:
         """Parse DTE from OCC symbol: TICKER + YYMMDD + C/P + strike."""
         try:
-            i = 0
-            while i < len(occ_symbol) and occ_symbol[i].isalpha():
-                i += 1
+            i = len(parse_occ_ticker(occ_symbol))
             date_str = occ_symbol[i:i + 6]
             expiry = datetime.strptime(date_str, "%y%m%d").date()
             return max((expiry - date.today()).days, 0)

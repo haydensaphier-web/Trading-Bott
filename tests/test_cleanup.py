@@ -17,3 +17,11 @@ def test_parse_occ_ticker_long_ticker():
 def test_parse_occ_ticker_single_letter():
     from utils.options import parse_occ_ticker
     assert parse_occ_ticker("F240119C00012000") == "F"
+
+def test_parse_occ_ticker_empty():
+    from utils.options import parse_occ_ticker
+    assert parse_occ_ticker("") == ""
+
+def test_parse_occ_ticker_no_alpha_prefix():
+    from utils.options import parse_occ_ticker
+    assert parse_occ_ticker("123456") == ""

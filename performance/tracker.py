@@ -30,6 +30,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from utils.logger import get_logger
+from utils.options import parse_occ_ticker
 
 logger = get_logger(__name__)
 
@@ -1093,10 +1094,7 @@ def _avg(values: list) -> float:
 
 
 def _ticker_from_occ(occ_symbol: str) -> str:
-    i = 0
-    while i < len(occ_symbol) and occ_symbol[i].isalpha():
-        i += 1
-    return occ_symbol[:i]
+    return parse_occ_ticker(occ_symbol)
 
 
 def _current_streaks(closed_trades: list) -> tuple[int, int]:

@@ -25,6 +25,7 @@ from orchestrator import Orchestrator
 from agents.sector_selector import SectorSelectorAgent
 from performance.tracker import PerformanceTracker
 from utils.logger import get_logger
+from utils.options import parse_occ_ticker
 
 logger = get_logger(__name__)
 
@@ -559,13 +560,7 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False):
     live_positions = alpaca.get_open_positions() if not dry_run else []
 
     # Extract base tickers already held (e.g. "XLI260327P00163000" → "XLI")
-    def _base_ticker(sym: str) -> str:
-        i = 0
-        while i < len(sym) and sym[i].isalpha():
-            i += 1
-        return sym[:i]
-
-    open_tickers = {_base_ticker(p.symbol) for p in live_positions}
+    open_tickers = {parse_occ_ticker(p.symbol) for p in live_positions}
 
     # Also include tickers that are in the tracker as open (submitted but not yet filled by Alpaca).
     # Without this, a pending/unfilled order for a ticker would not block re-entry on the next scan.
@@ -874,10 +869,7 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False):
 def _underlying_price(occ_symbol: str) -> float | None:
     """Extract ticker from OCC symbol and fetch current underlying price."""
     try:
-        i = 0
-        while i < len(occ_symbol) and occ_symbol[i].isalpha():
-            i += 1
-        ticker = occ_symbol[:i]
+        ticker = parse_occ_ticker(occ_symbol)
         return MarketDataClient().get_latest_price(ticker)
     except Exception:
         return None
@@ -924,11 +916,7 @@ async def hard_stop_monitor(dry_run: bool = False):
                     # Cooldown: block re-entry today
                     from datetime import date as _date
                     today_str = _date.today().isoformat()
-                    ticker = pos.symbol
-                    i = 0
-                    while i < len(ticker) and ticker[i].isalpha():
-                        i += 1
-                    _ticker_cooldown[ticker[:i]] = today_str
+                    _ticker_cooldown[parse_occ_ticker(pos.symbol)] = today_str
 
             # 2. Fast trail: was profitable, reversing sharply
             # Peak is populated by the 15-min sl_tp_monitor (SmartPositionMonitor class-level state).
@@ -1071,11 +1059,8 @@ async def accelerated_stop_monitor(dry_run: bool = False):
                         )
                         _entry_store.remove(symbol)
                         # Cooldown: block same ticker re-entry today
-                        i = 0
-                        while i < len(symbol) and symbol[i].isalpha():
-                            i += 1
                         from datetime import date as _date_accel
-                        _ticker_cooldown[symbol[:i]] = _date_accel.today().isoformat()
+                        _ticker_cooldown[parse_occ_ticker(symbol)] = _date_accel.today().isoformat()
                     del _at_risk_hit[symbol]
             else:
                 # Position recovered above threshold — reset counter
@@ -1120,11 +1105,7 @@ async def sl_tp_monitor(dry_run: bool = False):
                 alpaca.close_position(sig.symbol)
                 entry_store.remove(sig.symbol)
                 if sig.action == "stop" and sig.pnl_pct < 0:
-                    ticker = sig.symbol
-                    i = 0
-                    while i < len(ticker) and ticker[i].isalpha():
-                        i += 1
-                    ticker = ticker[:i]
+                    ticker = parse_occ_ticker(sig.symbol)
                     _ticker_cooldown[ticker] = today_str
                     logger.info(f"[Main] Cooldown set: {ticker} — no re-entry today")
         elif sig.action == "trail":

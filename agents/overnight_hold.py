@@ -27,6 +27,7 @@ from agents.sentiment import SentimentAgent
 from data.market_data import MarketDataClient
 from data.options_chain import OptionsChainClient
 from utils.logger import get_logger
+from utils.options import parse_occ_ticker
 
 logger = get_logger(__name__)
 
@@ -322,10 +323,8 @@ def _parse_occ(occ_symbol: str):
     Returns (ticker, direction, dte, strike) or (None, None, None, None).
     """
     try:
-        i = 0
-        while i < len(occ_symbol) and occ_symbol[i].isalpha():
-            i += 1
-        ticker   = occ_symbol[:i]
+        ticker   = parse_occ_ticker(occ_symbol)
+        i        = len(ticker)
         expiry   = datetime.strptime(occ_symbol[i:i + 6], "%y%m%d").date()
         dte      = max((expiry - date.today()).days, 0)
         direction = "call" if occ_symbol[i + 6] == "C" else "put"
