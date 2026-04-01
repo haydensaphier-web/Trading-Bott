@@ -23,6 +23,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel
 from utils.logger import get_logger
+from utils.options import parse_occ_ticker
 from config import ET
 
 logger = get_logger(__name__)
@@ -525,7 +526,7 @@ class RiskManagementAgent:
 
     def check_correlation(self, positions: list) -> bool:
         from collections import Counter
-        tickers = [self._parse_ticker(p.symbol) for p in positions]
+        tickers = [parse_occ_ticker(p.symbol) for p in positions]
         prefix_counts = Counter(t[:2] for t in tickers if len(t) >= 2)
         for prefix, count in prefix_counts.items():
             if count > 3:
@@ -534,12 +535,6 @@ class RiskManagementAgent:
                 )
                 return True
         return False
-
-    def _parse_ticker(self, occ_symbol: str) -> str:
-        i = 0
-        while i < len(occ_symbol) and occ_symbol[i].isalpha():
-            i += 1
-        return occ_symbol[:i]
 
     def _parse_dte(self, occ_symbol: str) -> Optional[int]:
         """Parse DTE from OCC symbol: TICKER + YYMMDD + C/P + strike."""

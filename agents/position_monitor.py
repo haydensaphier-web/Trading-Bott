@@ -29,6 +29,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel
 
 from utils.logger import get_logger
+from utils.options import parse_occ_ticker
 
 logger = get_logger(__name__)
 
@@ -171,7 +172,7 @@ class SmartPositionMonitor:
         velocity, acceleration, momentum_label = self._compute_momentum(snapshots)
 
         # ── Thesis score computation ───────────────────────────────────────
-        ticker = self._parse_ticker(symbol)
+        ticker = parse_occ_ticker(symbol)
         direction = None
         underlying_pnl_pct = None
         expected_option_pnl = None
@@ -798,13 +799,6 @@ class SmartPositionMonitor:
             return None
 
     # ── Utilities ──────────────────────────────────────────────────────────────
-
-    def _parse_ticker(self, occ_symbol: str) -> str:
-        """Extract ticker from OCC option symbol (letters before the date)."""
-        i = 0
-        while i < len(occ_symbol) and occ_symbol[i].isalpha():
-            i += 1
-        return occ_symbol[:i]
 
     def _parse_dte(self, occ_symbol: str) -> Optional[int]:
         """Parse DTE from OCC symbol: TICKER + YYMMDD + C/P + strike."""

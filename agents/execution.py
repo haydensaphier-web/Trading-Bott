@@ -28,6 +28,7 @@ from data.options_chain import OptionsChainClient
 from performance.entry_context import EntryContextStore
 from config import config, ET
 from utils.logger import get_logger
+from utils.options import parse_occ_ticker
 
 logger = get_logger(__name__)
 
@@ -314,14 +315,6 @@ class ExecutionAgent:
 
     # ── Entry context helpers ─────────────────────────────────────────────────
 
-    @staticmethod
-    def _parse_ticker(occ_symbol: str) -> str:
-        """Extract the underlying ticker from an OCC option symbol (leading alpha chars)."""
-        i = 0
-        while i < len(occ_symbol) and occ_symbol[i].isalpha():
-            i += 1
-        return occ_symbol[:i]
-
     def _write_entry_context(self, result: ExecutionResult) -> None:
         """
         Persist an entry snapshot to EntryContextStore.
@@ -330,7 +323,7 @@ class ExecutionAgent:
         try:
             if not result.option_symbol:
                 return
-            underlying = self._parse_ticker(result.option_symbol)
+            underlying = parse_occ_ticker(result.option_symbol)
             try:
                 underlying_price = MarketDataClient().get_latest_price(underlying)
             except Exception:
