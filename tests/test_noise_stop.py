@@ -90,3 +90,61 @@ def test_counter_cleaned_up_in_evaluate_all():
     mon.evaluate_all([], entry_store)
 
     assert sym not in mon._below_floor_count
+
+
+def test_single_check_below_floor_holds():
+    """First check below stop floor must NOT stop — Gate 3 needs 2 consecutive."""
+    mon = _fresh_monitor()
+    pos = _make_pos(pnl_pct=-0.22)
+    ctx = _make_ctx(underlying_now=95.0, underlying_entry=100.0)  # underlying down 5% vs call
+
+    with patch.object(mon, "_get_underlying_price", return_value=95.0):
+        sig = mon.evaluate_position(pos, ctx)
+
+    assert sig.action == "hold", f"Expected hold on first check, got {sig.action}: {sig.reasoning}"
+
+
+def test_two_consecutive_checks_with_broken_underlying_stops():
+    """Two consecutive checks below floor with underlying broken must fire stop."""
+    mon = _fresh_monitor()
+    sym = "AAPL260417C00200000"
+    pos = _make_pos(symbol=sym, pnl_pct=-0.22)
+    ctx = _make_ctx(underlying_now=95.0, underlying_entry=100.0)
+
+    with patch.object(mon, "_get_underlying_price", return_value=95.0):
+        sig1 = mon.evaluate_position(pos, ctx)
+        sig2 = mon.evaluate_position(pos, ctx)
+
+    assert sig1.action == "hold", f"First check should hold: {sig1.reasoning}"
+    assert sig2.action == "stop",  f"Second check should stop: {sig2.reasoning}"
+    assert sig2.exit_reason == "stop_loss"
+
+
+def test_gate2_suppresses_stop_when_underlying_strong():
+    """Gate 2: stop must not fire when underlying is still moving in thesis direction."""
+    mon = _fresh_monitor()
+    sym = "AAPL260417C00200000"
+    pos = _make_pos(symbol=sym, pnl_pct=-0.22)
+    # underlying UP 3% — call thesis intact; option drop is IV/spread noise
+    ctx = _make_ctx(underlying_now=103.0, underlying_entry=100.0)
+
+    with patch.object(mon, "_get_underlying_price", return_value=103.0):
+        sig1 = mon.evaluate_position(pos, ctx)
+        sig2 = mon.evaluate_position(pos, ctx)
+
+    assert sig1.action == "hold", f"First check should hold: {sig1.reasoning}"
+    assert sig2.action == "hold", f"Gate 2 should suppress stop (underlying strong): {sig2.reasoning}"
+
+
+def test_legacy_position_gate2_does_not_fire():
+    """Legacy position (no entry_context) — underlying is None in thesis_components, Gate 2 not met."""
+    mon = _fresh_monitor()
+    sym = "AAPL260417C00200000"
+    pos = _make_pos(symbol=sym, pnl_pct=-0.22)
+
+    sig1 = mon.evaluate_position(pos, None)  # no entry context
+    sig2 = mon.evaluate_position(pos, None)
+
+    # With no context, thesis_components["underlying"] = None → Gate 2 not met → no stop
+    assert sig1.action == "hold"
+    assert sig2.action == "hold", f"Legacy position Gate 2 should not fire (underlying=None): {sig2.reasoning}"

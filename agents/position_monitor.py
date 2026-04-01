@@ -326,14 +326,40 @@ class SmartPositionMonitor:
                 f"{underlying_pnl_pct:+.2%} against thesis. thesis={thesis_score}. Exiting."
             )
 
-        # 4. Option P&L stop-loss (thesis-gated threshold)
-        elif pnl_pct <= stop_threshold:
+        # 4. Multi-confirmation stop — 3 gates must all be true simultaneously:
+        #    Gate 1: P&L ≤ stop_threshold (floor armed)
+        #    Gate 2: underlying direction broken (score ≤ NOISE_STOP_UNDERLYING_THRESHOLD)
+        #    Gate 3: ≥ NOISE_STOP_CONFIRM_CHECKS consecutive checks below floor AND accel ≤ 0
+        elif (
+            pnl_pct <= stop_threshold
+            and thesis_components.get("underlying") is not None
+            and thesis_components["underlying"] <= NOISE_STOP_UNDERLYING_THRESHOLD
+            and floor_count >= NOISE_STOP_CONFIRM_CHECKS
+            and acceleration <= 0
+        ):
             exit_reason = "stop_loss"
             action = "stop"
             dte_note = f" ({dte} DTE)" if dte is not None and dte <= 5 else ""
+            _u_display = thesis_components.get("underlying", "?")
             reasoning = (
-                f"Stop loss — down {pnl_pct:.1%} vs {stop_threshold:.1%} threshold{dte_note}. "
+                f"Stop loss (confirmed) — P&L={pnl_pct:+.1%} vs {stop_threshold:.1%}{dte_note}. "
+                f"underlying={_u_display}/40 | "
+                f"accel={acceleration:+.3f} | gate1={floor_count}/{NOISE_STOP_CONFIRM_CHECKS} confirmed. "
                 f"thesis={thesis_score} | momentum={momentum_label} (v={velocity:+.2%}/chk)"
+            )
+
+        # 4b. Gate 1 armed but not all confirmation gates met — hold and report gate state
+        elif pnl_pct <= stop_threshold:
+            action = "hold"
+            exit_reason = None
+            dte_note = f" ({dte} DTE)" if dte is not None and dte <= 5 else ""
+            _u_display = thesis_components.get("underlying", "?")
+            reasoning = (
+                f"Gate1 armed ({floor_count}/{NOISE_STOP_CONFIRM_CHECKS}) — "
+                f"P&L={pnl_pct:+.1%} vs {stop_threshold:.1%}{dte_note}. "
+                f"underlying={_u_display}/40 | "
+                f"accel={acceleration:+.3f}. Awaiting confirmation. "
+                f"thesis={thesis_score} | momentum={momentum_label}"
             )
 
         # 5. Sharp reversal — was profitable, reversing fast
