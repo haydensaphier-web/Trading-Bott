@@ -40,3 +40,11 @@ def test_price_history_is_bounded():
     assert val.maxlen == 48
     # Cleanup
     del history["TESTBOUND"]
+
+
+def test_account_snapshot_fields():
+    from broker.alpaca_client import AccountSnapshot
+    snap = AccountSnapshot(portfolio_value=10000.0, buying_power=5000.0, open_position_count=3)
+    assert snap.portfolio_value == 10000.0
+    assert snap.buying_power == 5000.0
+    assert snap.open_position_count == 3

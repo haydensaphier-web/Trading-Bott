@@ -1,9 +1,16 @@
+from typing import NamedTuple
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import GetPortfolioHistoryRequest
 from config import config
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+class AccountSnapshot(NamedTuple):
+    portfolio_value: float
+    buying_power: float
+    open_position_count: int
 
 
 class AlpacaClient:
@@ -30,6 +37,16 @@ class AlpacaClient:
 
     def get_open_position_count(self) -> int:
         return len(self.get_open_positions())
+
+    def get_account_snapshot(self) -> AccountSnapshot:
+        """Fetch account and positions in two API calls, return all three values."""
+        account = self.get_account()
+        positions = self.get_open_positions()
+        return AccountSnapshot(
+            portfolio_value=float(account.portfolio_value),
+            buying_power=float(account.buying_power),
+            open_position_count=len(positions),
+        )
 
     def place_option_order(
         self,

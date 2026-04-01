@@ -36,7 +36,8 @@ class OrderManager:
             return False
 
         # Check position count limit
-        open_positions = self._alpaca.get_open_position_count()
+        snap = self._alpaca.get_account_snapshot()
+        open_positions = snap.open_position_count
         if open_positions >= config.MAX_OPEN_POSITIONS:
             logger.warning(
                 f"[OrderManager] {decision.ticker}: REJECTED — max positions reached "
@@ -45,8 +46,8 @@ class OrderManager:
             return False
 
         # Check buying power
-        portfolio_value = self._alpaca.get_portfolio_value()
-        buying_power = self._alpaca.get_buying_power()
+        portfolio_value = snap.portfolio_value
+        buying_power = snap.buying_power
         max_trade_value = portfolio_value * config.MAX_POSITION_PCT
 
         if buying_power < max_trade_value * 0.5:
