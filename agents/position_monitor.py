@@ -132,6 +132,7 @@ class SmartPositionMonitor:
     _underlying_history: dict[str, list[dict]] = defaultdict(list)
     _peak_pnl: dict[str, float] = {}
     _peak_underlying: dict[str, float] = {}
+    _below_floor_count: dict[str, int] = defaultdict(int)  # Gate 3: consecutive checks below floor
 
     # ── Public API ─────────────────────────────────────────────────────────────
 
