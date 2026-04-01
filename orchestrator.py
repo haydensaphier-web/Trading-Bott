@@ -143,8 +143,8 @@ class Orchestrator:
         intraday = None
         try:
             intraday = await asyncio.to_thread(self._market_data.get_intraday, ticker)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[Orchestrator] %s: intraday fetch unavailable — %s", ticker, exc)
 
         # Resolve sector ETF data and earnings from caches
         sector_etf_ohlcv = self._get_sector_etf_ohlcv(ticker)
@@ -488,8 +488,8 @@ class Orchestrator:
         if scan_time and ":" in scan_time:
             try:
                 scan_hour = int(scan_time.split(":")[0])
-            except ValueError:
-                pass
+            except ValueError as exc:
+                logger.debug("[Orchestrator] Could not parse scan_hour from %r — %s", scan_time, exc)
 
         async def _predict_one(ticker: str) -> tuple[str, dict]:
             ohlcv = self._ohlcv_cache.get(ticker)
@@ -564,7 +564,8 @@ class Orchestrator:
         try:
             with open(path) as f:
                 return json.load(f)
-        except Exception:
+        except Exception as exc:
+            logger.debug("[Orchestrator] Could not load risk_params.json — %s", exc)
             return {}
 
 
