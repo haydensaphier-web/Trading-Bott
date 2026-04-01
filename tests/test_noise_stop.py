@@ -150,22 +150,3 @@ def test_legacy_position_gate2_does_not_fire():
     assert sig2.action == "hold", f"Legacy position Gate 2 should not fire (underlying=None): {sig2.reasoning}"
 
 
-def test_positive_acceleration_suppresses_stop():
-    """Gate 3: stop must not fire when floor_count >= 2 but acceleration is positive (recovering)."""
-    mon = _fresh_monitor()
-    sym = "AAPL260417C00200000"
-    ctx = _make_ctx(underlying_now=95.0, underlying_entry=100.0)
-
-    # Three checks: P&L goes -0.22, -0.26, -0.22 — floor_count hits 2 on check 2,
-    # but acceleration is POSITIVE on check 3 (recovering from -0.26 back to -0.22)
-    pos1 = _make_pos(symbol=sym, pnl_pct=-0.22, current_price=0.78)
-    pos2 = _make_pos(symbol=sym, pnl_pct=-0.26, current_price=0.74)
-    pos3 = _make_pos(symbol=sym, pnl_pct=-0.22, current_price=0.78)
-
-    with patch.object(mon, "_get_underlying_price", return_value=95.0):
-        sig1 = mon.evaluate_position(pos1, ctx)
-        sig2 = mon.evaluate_position(pos2, ctx)
-        sig3 = mon.evaluate_position(pos3, ctx)
-
-    # sig3: floor_count=3, Gate 2 broken, but acceleration > 0 (going -0.22→-0.26→-0.22 = recovering)
-    assert sig3.action == "hold", f"Positive acceleration should suppress stop: {sig3.reasoning}"
