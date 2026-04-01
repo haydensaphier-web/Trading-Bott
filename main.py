@@ -119,6 +119,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--backtest-spy-trend", default="bull",
                         choices=["bull", "bear", "unknown"],
                         help="SPY trend context for backtest (default: bull)")
+    parser.add_argument(
+        "--recommend",
+        action="store_true",
+        help="Run full scan and print top 3 ranked candidates — no orders placed",
+    )
+    parser.add_argument(
+        "--min-dte",
+        type=int,
+        default=14,
+        dest="min_dte",
+        help="Minimum DTE for recommended contracts (default: 14)",
+    )
     return parser.parse_args()
 
 

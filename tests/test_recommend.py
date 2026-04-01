@@ -78,3 +78,24 @@ def test_print_recommendations_truncates_long_reasoning():
     out = captured.getvalue()
     assert "..." in out
     assert "X" * 121 not in out
+
+
+def test_recommend_arg_parsed():
+    """--recommend flag must be parsed to args.recommend=True."""
+    import sys
+    from unittest.mock import patch
+    with patch("sys.argv", ["main.py", "--recommend"]):
+        from main import parse_args
+        args = parse_args()
+    assert args.recommend is True
+    assert args.min_dte == 14  # default
+
+
+def test_min_dte_arg_parsed():
+    """--min-dte 21 must parse to args.min_dte=21."""
+    import sys
+    from unittest.mock import patch
+    with patch("sys.argv", ["main.py", "--recommend", "--min-dte", "21"]):
+        from main import parse_args
+        args = parse_args()
+    assert args.min_dte == 21
