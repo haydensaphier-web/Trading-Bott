@@ -8,7 +8,6 @@ Usage:
 import argparse
 import asyncio
 import os
-from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -21,14 +20,13 @@ from agents.market_regime import MarketRegimeFilter, MarketRegime
 from agents.overnight_hold import OvernightHoldAgent
 from agents.research_graph import research_candidate
 from agents.premarket import PremarketContext
-from config import config
+from config import config, ET
 from orchestrator import Orchestrator
 from agents.sector_selector import SectorSelectorAgent
 from performance.tracker import PerformanceTracker
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
-ET = ZoneInfo("America/New_York")
 
 # Sector selection cached daily — picked once before first scan, reused for all scans
 _sector_cache: dict = {"date": None, "selection": None}

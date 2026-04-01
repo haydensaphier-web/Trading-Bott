@@ -13,14 +13,12 @@ import os
 import re
 import sys
 from datetime import date, datetime, timedelta
-from zoneinfo import ZoneInfo
 
 # Make bot modules importable
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from flask import Flask, redirect, render_template_string, request, session, url_for
-
-ET = ZoneInfo("America/New_York")
+from config import ET
 
 DASHBOARD_USER = os.getenv("DASHBOARD_USER", "Hayden")
 DASHBOARD_PASS = os.getenv("DASHBOARD_PASS", "Saphier")
@@ -1401,6 +1399,13 @@ def _render_scan(a: dict) -> str:
         else:                 act_cls, act_txt = "act-skip", action.upper().replace("_"," ")
 
         sc, st = C["green"], "✓ EXECUTED"
+        limit_price = e.get("limit_price")
+        limit_badge = (
+            f'<span style="font-size:10px;font-weight:700;font-family:monospace;'
+            f'color:{C["yellow"]};background:{C["yellow"]}18;border:1px solid {C["yellow"]}55;'
+            f'border-radius:4px;padding:2px 7px;margin-left:8px;letter-spacing:.04em;">'
+            f'LIMIT @ ${limit_price:.2f}</span>'
+        ) if limit_price else ""
 
         pct  = int(score * 100)
         fill = C["green"] if score >= 0.65 else C["yellow"] if score >= 0.45 else C["red"]
@@ -1431,7 +1436,7 @@ def _render_scan(a: dict) -> str:
       <span class="ticker">{e.get('ticker','')}</span>
       <span class="act {act_cls}" style="margin-left:8px;">{act_txt}</span>
     </div>
-    <span style="color:{sc};font-size:12px;font-weight:700;white-space:nowrap;margin-left:12px;">{st}</span>
+    <span style="color:{sc};font-size:12px;font-weight:700;white-space:nowrap;margin-left:12px;">{st}</span>{limit_badge}
   </div>
   <div class="score-bar"><div class="score-fill" style="width:{pct}%;background:{fill};"></div></div>
   <div style="display:flex;justify-content:space-between;color:{C['muted']};font-size:11px;margin-top:3px;">

@@ -27,7 +27,7 @@ from agents.alerts import AlertsAgent
 from broker.order_manager import TradeDecision
 from data.market_data import MarketDataClient
 from data.options_chain import OptionsChainClient
-from config import config
+from config import config, ET
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -583,11 +583,10 @@ _MAX_SIGNAL_LOG_ENTRIES = 5000
 def _build_signal_log_entry(signal, scan_time: str, regime: str) -> dict:
     """Build a signal log entry for direction accuracy tracking (B4)."""
     from datetime import datetime
-    from zoneinfo import ZoneInfo
     return {
         "ticker":       signal.ticker,
         "direction":    signal.direction,
-        "logged_at":    datetime.now(ZoneInfo("America/New_York")).isoformat(),
+        "logged_at":    datetime.now(ET).isoformat(),
         "scan_time":    scan_time,
         "regime":       regime,
         # Gate A/B/C metrics

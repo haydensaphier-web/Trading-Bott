@@ -1,7 +1,10 @@
 import os
 from dotenv import load_dotenv
+from zoneinfo import ZoneInfo
 
 load_dotenv()
+
+ET = ZoneInfo("America/New_York")
 
 
 class Config:

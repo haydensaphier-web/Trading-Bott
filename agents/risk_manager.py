@@ -20,14 +20,12 @@ import json
 from collections import defaultdict
 from datetime import date, datetime
 from typing import Literal, Optional
-from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
 from utils.logger import get_logger
+from config import ET
 
 logger = get_logger(__name__)
-
-ET = ZoneInfo("America/New_York")
 
 # ── Correlated group definitions ───────────────────────────────────────────────
 CORRELATED_GROUPS: dict[str, list[str]] = {

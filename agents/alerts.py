@@ -17,18 +17,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from zoneinfo import ZoneInfo
-
 from agents.execution import ExecutionResult
 from broker.order_manager import TradeDecision
-from config import config
+from config import config, ET
 from utils.logger import get_logger
 
 _ALERTS_DIR = os.path.join(os.path.dirname(__file__), "..", "alerts")
 _LOG_FILE   = os.path.join(_ALERTS_DIR, "alerts_log.json")
 
 logger = get_logger(__name__)
-ET = ZoneInfo("America/New_York")
 
 
 @dataclass
@@ -429,6 +426,8 @@ class AlertsAgent:
             "spread_pct":       e.result.spread_pct,
             "contracts":        e.result.contracts,
             "total_cost":       e.result.total_cost,
+            "limit_price":      e.result.limit_price,
+            "order_id":         e.result.order_id,
             "reasoning":        e.decision.reasoning or "",
             "signals":          dict(e.decision.signals) if e.decision.signals else {},
         })

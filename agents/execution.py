@@ -17,7 +17,6 @@ No LLM calls. Every decision is rule-based and auditable.
 
 from datetime import date, datetime
 from typing import Optional
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 from pydantic import BaseModel, Field
@@ -27,12 +26,10 @@ from broker.order_manager import TradeDecision
 from data.market_data import MarketDataClient
 from data.options_chain import OptionsChainClient
 from performance.entry_context import EntryContextStore
-from config import config
+from config import config, ET
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
-
-ET = ZoneInfo("America/New_York")
 
 # ── Execution parameters ───────────────────────────────────────────────────────
 TARGET_DELTA          = 0.35   # Ideal delta for strike selection (slightly OTM)
