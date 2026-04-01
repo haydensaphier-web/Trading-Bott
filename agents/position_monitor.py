@@ -281,6 +281,13 @@ class SmartPositionMonitor:
             thesis_score,
         )
 
+        # ── Gate 1 counter: track consecutive checks below stop floor ─────
+        if pnl_pct <= stop_threshold:
+            self._below_floor_count[symbol] = self._below_floor_count.get(symbol, 0) + 1
+        else:
+            self._below_floor_count[symbol] = 0
+        floor_count = self._below_floor_count[symbol]
+
         # ── Decision logic (priority order) ───────────────────────────────
 
         exit_reason: Optional[str] = None
@@ -468,15 +475,6 @@ class SmartPositionMonitor:
 
         entry_store — EntryContextStore instance; entry_store.read(symbol) -> dict | None
         """
-        if not positions:
-            logger.info("[SmartMonitor] No open positions to evaluate")
-            return []
-
-        signals = [
-            self.evaluate_position(pos, entry_store.read(pos.symbol))
-            for pos in positions
-        ]
-
         # Clean up tracking state for positions that are no longer open
         open_symbols = {p.symbol for p in positions}
         for sym in list(self._price_history.keys()):
@@ -485,6 +483,19 @@ class SmartPositionMonitor:
                 self._underlying_history.pop(sym, None)
                 self._peak_pnl.pop(sym, None)
                 self._peak_underlying.pop(sym, None)
+                self._below_floor_count.pop(sym, None)
+        for sym in list(self._below_floor_count.keys()):
+            if sym not in open_symbols:
+                self._below_floor_count.pop(sym, None)
+
+        if not positions:
+            logger.info("[SmartMonitor] No open positions to evaluate")
+            return []
+
+        signals = [
+            self.evaluate_position(pos, entry_store.read(pos.symbol))
+            for pos in positions
+        ]
 
         return signals
 
