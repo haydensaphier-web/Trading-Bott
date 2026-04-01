@@ -875,6 +875,54 @@ def _underlying_price(occ_symbol: str) -> float | None:
         return None
 
 
+def _print_recommendations(candidates: list, min_dte: int = 14) -> None:
+    """Print top-N recommend candidates to stdout in a clean human-readable format."""
+    SEP = "━" * 44
+    print(f"\n{SEP}")
+    print(f" BOT RECOMMENDATION — Top 3 (min {min_dte} DTE)")
+    print(SEP)
+
+    if not candidates:
+        print("\nNo candidates passed the conviction gate.")
+        print("Market conditions may not support a trade right now.")
+        print(f"{SEP}\n")
+        return
+
+    for i, (decision, result) in enumerate(candidates, 1):
+        conviction = abs(decision.bull_bear_score - 0.50) * 2
+        action_str = "BUY CALL" if decision.action == "buy_call" else "BUY PUT"
+
+        # Parse expiry date from OCC symbol (TICKER + YYMMDD + C/P + strike)
+        expiry_str = ""
+        if result.option_symbol:
+            try:
+                from utils.options import parse_occ_ticker as _parse
+                from datetime import datetime as _dt2
+                ticker_len = len(_parse(result.option_symbol))
+                date_part = result.option_symbol[ticker_len:ticker_len + 6]
+                expiry_str = _dt2.strptime(date_part, "%y%m%d").strftime("%Y-%m-%d")
+            except Exception:
+                expiry_str = "unknown"
+
+        premium_per_share = (result.premium_per_contract or 0) / 100
+        if result.premium_per_contract:
+            premium_str = f"${premium_per_share:.2f}/share (${result.premium_per_contract:.0f}/contract)"
+        else:
+            premium_str = "N/A"
+
+        reasoning = decision.reasoning or ""
+        if len(reasoning) > 120:
+            reasoning = reasoning[:120] + "..."
+
+        print(f"\n#{i}  {result.ticker}  {action_str}  |  Conviction: {conviction:.2f}  |  Score: {result.score:.1f}")
+        if result.option_symbol:
+            print(f"    {result.option_symbol}  |  Strike ${result.strike}  |  Expiry {expiry_str}  ({result.dte} DTE)")
+        print(f"    Premium: {premium_str}  |  Delta: {result.delta}")
+        print(f"    Reasoning: {reasoning}")
+
+    print(f"\n{SEP}\n")
+
+
 async def hard_stop_monitor(dry_run: bool = False):
     """
     Lightweight 60-second price check — no LLM, no risk agent.
