@@ -283,7 +283,7 @@ class SmartPositionMonitor:
 
         # ── Gate 1 counter: track consecutive checks below stop floor ─────
         if pnl_pct <= stop_threshold:
-            self._below_floor_count[symbol] = self._below_floor_count.get(symbol, 0) + 1
+            self._below_floor_count[symbol] += 1
         else:
             self._below_floor_count[symbol] = 0
         floor_count = self._below_floor_count[symbol]
@@ -344,7 +344,7 @@ class SmartPositionMonitor:
             reasoning = (
                 f"Stop loss (confirmed) — P&L={pnl_pct:+.1%} vs {stop_threshold:.1%}{dte_note}. "
                 f"underlying={_u_display}/40 | "
-                f"accel={acceleration:+.3f} | gate1={floor_count}/{NOISE_STOP_CONFIRM_CHECKS} confirmed. "
+                f"accel={acceleration:+.3f} | gate3={floor_count}/{NOISE_STOP_CONFIRM_CHECKS} confirmed. "
                 f"thesis={thesis_score} | momentum={momentum_label} (v={velocity:+.2%}/chk)"
             )
 
@@ -355,7 +355,7 @@ class SmartPositionMonitor:
             dte_note = f" ({dte} DTE)" if dte is not None and dte <= 5 else ""
             _u_display = thesis_components.get("underlying", "?")
             reasoning = (
-                f"Gate1 armed ({floor_count}/{NOISE_STOP_CONFIRM_CHECKS}) — "
+                f"Gate3 confirms ({floor_count}/{NOISE_STOP_CONFIRM_CHECKS}) — "
                 f"P&L={pnl_pct:+.1%} vs {stop_threshold:.1%}{dte_note}. "
                 f"underlying={_u_display}/40 | "
                 f"accel={acceleration:+.3f}. Awaiting confirmation. "

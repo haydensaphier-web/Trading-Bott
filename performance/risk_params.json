@@ -36,7 +36,6 @@
   "hold_threshold": 60,
   "hard_stop_pct": -0.35,
   "noise_stop_confirm_checks": 2,
-  "noise_stop_floor_pct": -0.2,
   "peak_portfolio_value": 77872.94,
   "drawdown_recovery_mode": false,
   "llm_analyst_verdict": "",
