@@ -17,7 +17,7 @@ Key behaviors:
 """
 
 import json
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import date, datetime
 from typing import Literal, Optional
 
@@ -217,7 +217,7 @@ class RiskSignal(BaseModel):
 
 class RiskManagementAgent:
     # Per-position state — persists within the running process (across 15-min checks)
-    _price_history: dict[str, list[dict]] = defaultdict(list)
+    _price_history: dict[str, deque] = defaultdict(lambda: deque(maxlen=48))
     _peak_pnl: dict[str, float] = {}
 
     def evaluate_position(self, position) -> RiskSignal:

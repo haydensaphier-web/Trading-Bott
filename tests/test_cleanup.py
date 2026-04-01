@@ -25,3 +25,18 @@ def test_parse_occ_ticker_empty():
 def test_parse_occ_ticker_no_alpha_prefix():
     from utils.options import parse_occ_ticker
     assert parse_occ_ticker("123456") == ""
+
+
+def test_price_history_is_bounded():
+    import collections
+    from agents.risk_manager import RiskManagementAgent
+    # Access the class-level defaultdict
+    history = RiskManagementAgent._price_history
+    assert isinstance(history, collections.defaultdict)
+    # Trigger key creation
+    history["TESTBOUND"].append({"price": 1.0})
+    val = history["TESTBOUND"]
+    assert isinstance(val, collections.deque), f"Expected deque, got {type(val)}"
+    assert val.maxlen == 48
+    # Cleanup
+    del history["TESTBOUND"]
