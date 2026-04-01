@@ -78,6 +78,9 @@ EOD_TP_SCALE = {int(k): v for k, v in _eod_raw.items()}
 
 TRAIL_TRIGGER_RATIO = _adaptive.get("trail_trigger_ratio", 0.52)
 
+NOISE_STOP_UNDERLYING_THRESHOLD = 10   # Gate 2: underlying direction score (out of 40) ≤ this = broken
+NOISE_STOP_CONFIRM_CHECKS = int(_adaptive.get("noise_stop_confirm_checks", 2))  # Gate 3: consecutive checks required
+
 # ── Momentum parameters (mirrored from risk_manager) ─────────────────────────
 STRONG_MOMENTUM_VELOCITY  =  0.03
 FADING_MOMENTUM_VELOCITY  = -0.01
