@@ -186,6 +186,12 @@ class ExecutionAgent:
             result.success = False
             result.rejection_reason = "Cannot place — missing symbol or contract count"
             return result
+        ok, reason = self._validate(result.ticker)
+        if not ok:
+            result.success = False
+            result.action = "rejected"
+            result.rejection_reason = reason
+            return result
         placed = self._place_order(result.option_symbol, result.contracts, limit_price=result.limit_price)
         result.success = placed
         if not placed:

@@ -306,3 +306,48 @@ class TestWeightLearning:
                 f"Weights should change after update using quant fields; "
                 f"before={initial_weights}, after={new_weights}"
             )
+
+
+class TestPlaceWinnerValidation:
+    """R2: place_winner must enforce _validate() to prevent cooldown/position-limit bypass."""
+
+    def _make_result(self):
+        from agents.execution import ExecutionResult
+        return ExecutionResult(
+            ticker="AAPL",
+            action="buy_call",
+            success=False,
+            option_symbol="AAPL20260101C00150000",
+            contracts=1,
+            limit_price=1.05,
+        )
+
+    def test_place_winner_rejects_when_validate_fails(self):
+        """_validate returning (False, reason) must cause place_winner to reject."""
+        from unittest.mock import patch
+        from agents.execution import ExecutionAgent
+
+        agent = ExecutionAgent.__new__(ExecutionAgent)
+        result = self._make_result()
+
+        with patch.object(agent, "_validate", return_value=(False, "cooldown")):
+            out = agent.place_winner(result)
+
+        assert out.success is False
+        assert out.action == "rejected"
+        assert out.rejection_reason == "cooldown"
+
+    def test_place_winner_proceeds_when_validate_passes(self):
+        """_validate returning (True, '') must allow place_winner to place the order."""
+        from unittest.mock import patch
+        from agents.execution import ExecutionAgent
+
+        agent = ExecutionAgent.__new__(ExecutionAgent)
+        result = self._make_result()
+
+        with patch.object(agent, "_validate", return_value=(True, "")), \
+             patch.object(agent, "_place_order", return_value=True), \
+             patch.object(agent, "_write_entry_context", return_value=None):
+            out = agent.place_winner(result)
+
+        assert out.success is True
