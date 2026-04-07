@@ -774,6 +774,7 @@ class QuantSignalAgent:
 
         # ── Gate D: Signal Stack Score ────────────────────────────────────────
         # Computed only when base gates pass. Requires min_signal_score to trade.
+        min_score = int(rp.get("min_signal_score", 4))
         score = 0
         score_gate = False
         adx_slope_v, adx_rising_v = None, False
@@ -800,8 +801,6 @@ class QuantSignalAgent:
         hv_low_v = False
 
         if momentum_gate:
-            min_score = int(rp.get("min_signal_score", 4))
-
             # ADX slope (+1) — trend strengthening, not topping
             adx_slope_v, adx_rising_v = _adx_slope(ohlcv)
             if adx_rising_v:
@@ -927,9 +926,8 @@ class QuantSignalAgent:
                 )
                 score += ts_delta
 
-            # Gate D: score computed for logging only — no longer blocks execution.
-            # Factors logged to signal_log.json; correlations discovered post-hoc.
-            score_gate = True
+            # Gate D: enforce min_signal_score — trades require confirming factors.
+            score_gate = score >= min_score
 
         # ── Build signal ──────────────────────────────────────────────────────
         all_gates = trend_gate and volatility_gate and momentum_gate and score_gate

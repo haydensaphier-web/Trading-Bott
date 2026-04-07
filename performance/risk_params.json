@@ -14,33 +14,25 @@
     "3": -0.2,
     "5": -0.25
   },
-  "last_updated": "2026-03-31",
-  "learning_notes": [
-    "Breakeven raised 11% -> 8%: stop-wins avg 3.1% (too small), max 4.9%",
-    "Stop tightened -10% -> -5%: avg loss -28.6% gaps through stop",
-    "Trail trigger lowered 30% -> 30%: median win only 4.8%",
-    "CRITICAL: Loss/win asymmetry \u2014 avg loss 28.6% vs avg win 6.7% (4.3x). Tightening stops and raising breakeven.",
-    "[StatAnalysis] Strategy grade: F | 4 signals",
-    "[StatAnalysis] CRITICAL: Win rate is significantly BELOW 50% \u2014 strategy is losing money systematically.",
-    "[StatAnalysis] CRITICAL: Win rate (27%) is BELOW breakeven (81%). Edge margin: -54.1%."
-  ],
+  "last_updated": "2026-04-06",
+  "learning_notes": [],
   "stats_snapshot": {
-    "total_trades": 52,
-    "win_rate": 0.2692307692307692,
-    "avg_win": 0.067,
-    "avg_loss": -0.2863,
-    "stop_wins": 7,
-    "target_wins": 1,
-    "eod_wins": 1
+    "total_trades": 4,
+    "win_rate": 0.0,
+    "avg_win": 0,
+    "avg_loss": -0.1573,
+    "stop_wins": 0,
+    "target_wins": 0,
+    "eod_wins": 0
   },
   "hold_threshold": 60,
   "hard_stop_pct": -0.35,
   "noise_stop_confirm_checks": 2,
   "peak_portfolio_value": 77872.94,
   "drawdown_recovery_mode": false,
-  "llm_analyst_verdict": "",
+  "llm_analyst_verdict": "Insufficient data (4 trades).",
   "llm_top_issues": [],
-  "llm_recommended_focus": "",
+  "llm_recommended_focus": "Accumulate more trade history.",
   "vix_entry_gate_enabled": true,
   "vix_entry_gate_threshold": 30.0,
   "feature_flags": {
@@ -49,5 +41,6 @@
     "intraday_momentum_confirmation": false,
     "earnings_iv_expansion_bonus": false,
     "portfolio_heat_gate": false
-  }
+  },
+  "min_signal_score": 4
 }
