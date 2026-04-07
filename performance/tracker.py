@@ -29,6 +29,7 @@ from datetime import date, datetime
 from typing import Optional
 from zoneinfo import ZoneInfo
 
+from agents.pattern_memory import PatternMemory as _PatternMemory
 from utils.logger import get_logger
 from utils.options import parse_occ_ticker
 
@@ -243,10 +244,6 @@ class PerformanceTracker:
         quant_signal=None,
         order_id: str | None = None,
         submitted_at: str | None = None,
-        expiry: str | None = None,
-        strike: float | None = None,
-        delta: float | None = None,
-        entry_stock_price: float | None = None,
     ):
         """Save a newly opened trade with its agent signals."""
         closed_count = sum(1 for t in self._trades if t["closed"])
@@ -357,8 +354,7 @@ class PerformanceTracker:
         if self._pattern_memory is not None:
             qs = trade.get("quant") or {}
             if qs:
-                from agents.pattern_memory import PatternMemory as _PM
-                fp = _PM.build_fingerprint(
+                fp = _PatternMemory.build_fingerprint(
                     sector=qs.get("sector"),
                     adx=qs.get("adx"),
                     iv_rv_ratio=qs.get("iv_rv_ratio"),
