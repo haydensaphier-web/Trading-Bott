@@ -27,9 +27,9 @@ class Config:
     MAX_SECTOR_POSITIONS: int = 3  # max positions in same sector at once
 
     # Quant signal gate defaults — overridden at runtime by statistical_engine learned values in risk_params.json
-    IV_RV_THRESHOLD: float = 1.20    # max IV/RV ratio — above = buying expensive vol, skip
+    IV_RV_THRESHOLD: float = 1.00    # tightened from 1.20: buyers need IV ≤ RV for positive vol edge
     ADX_THRESHOLD: float = 25.0      # min ADX — below = ranging market, directional options fail
-    ROC_THRESHOLD: float = 0.0       # min |5d ROC| — 0 means just needs correct direction
+    ROC_THRESHOLD: float = 1.5       # tightened from 0.0: require +1.5% 5d move, not just direction
     VOLUME_THRESHOLD: float = 0.8    # min volume ratio vs 20-day avg
 
     # Claude models — Sonnet/Haiku kept for meta-analyst (not in trade path)

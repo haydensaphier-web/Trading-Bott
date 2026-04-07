@@ -235,7 +235,12 @@ def _atm_iv(chain: pd.DataFrame, current_price: float, direction: str = "call") 
     """
     if chain is None or chain.empty:
         return None
-    side = chain[chain["type"] == direction].copy()
+    # Support both "type" and "option_type" column names
+    type_col = next((c for c in chain.columns if c.lower() in ("type", "option_type")), None)
+    if type_col is not None:
+        side = chain[chain[type_col] == direction].copy()
+    else:
+        side = pd.DataFrame()
     if side.empty:
         # Fall back to the other side
         side = chain.copy()
@@ -376,7 +381,7 @@ def _detect_unusual_flow(chain: pd.DataFrame, direction: str) -> tuple[bool, flo
     if chain is None or chain.empty:
         return False, 0.0
     cols = chain.columns.tolist()
-    type_col = next((c for c in cols if c.lower() == "type"), None)
+    type_col = next((c for c in chain.columns if c.lower() in ("type", "option_type")), None)
     vol_col  = next((c for c in cols if "volume" in c.lower()), None)
     oi_col   = next((c for c in cols if "open_interest" in c.lower() or c.lower() == "oi"), None)
     if not all([type_col, vol_col, oi_col]):
@@ -398,7 +403,7 @@ def _compute_pc_oi(chain: pd.DataFrame) -> Optional[float]:
     if chain is None or chain.empty:
         return None
     cols = chain.columns.tolist()
-    type_col = next((c for c in cols if c.lower() == "type"), None)
+    type_col = next((c for c in chain.columns if c.lower() in ("type", "option_type")), None)
     oi_col   = next((c for c in cols if "open_interest" in c.lower() or c.lower() == "oi"), None)
     if not type_col or not oi_col:
         return None

@@ -42,5 +42,7 @@
     "earnings_iv_expansion_bonus": false,
     "portfolio_heat_gate": false
   },
-  "min_signal_score": 4
+  "min_signal_score": 4,
+  "iv_rv_threshold": 1.0,
+  "roc_threshold": 1.5
 }

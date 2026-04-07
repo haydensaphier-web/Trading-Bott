@@ -99,7 +99,7 @@ class MarketRegimeFilter:
         Called once per day at the 9:15 pre-market scan.
         """
         try:
-            spy_df = self._data.get_ohlcv("SPY", days=250)
+            spy_df = self._data.get_ohlcv("SPY", days=400)
         except Exception as e:
             logger.warning(f"[RegimeFilter] SPY data fetch failed: {e} — defaulting to normal")
             return self._default("SPY data unavailable")
