@@ -284,7 +284,7 @@ class Orchestrator:
                         iv_rv_ratio=full_sig.iv_rv_ratio,
                         regime=regime,
                         spy_trend=self._spy_ema200_trend,
-                        direction=full_sig.direction,
+                        direction=dec.action,
                     )
                     edge = self._pattern_memory.query_edge(fp)
                     if edge is not None and edge["win_rate"] < 0.35 and edge["sample_count"] >= 10:
@@ -292,7 +292,7 @@ class Orchestrator:
                             f"Pattern gate: {edge['win_rate']:.0%} win rate "
                             f"on {edge['sample_count']} similar setups"
                         )
-                        logger.info("[Orchestrator] %s: blocked by pattern gate -- %s", ticker, reason)
+                        logger.warning("[Orchestrator] %s: blocked by pattern gate -- %s", ticker, reason)
                         result.skipped.append({"ticker": ticker, "reason": reason})
                         continue
             # ── End pattern gate ──────────────────────────────────────────────
@@ -353,6 +353,17 @@ class Orchestrator:
                     f"[Orchestrator] ✅ {decision.ticker}: {decision.action} | "
                     f"symbol={exec_result.option_symbol} cost=${exec_result.total_cost:.0f}"
                 )
+
+        # Fire alerts (non-blocking)
+        try:
+            await asyncio.to_thread(
+                self._alerts.send_scan_summary,
+                result.execution_results,
+                result.skipped,
+                dry_run=dry_run,
+            )
+        except Exception as e:
+            logger.warning(f"[Orchestrator] Alert send failed: {e}")
 
         logger.info(
             f"[Orchestrator] Scan complete | "
