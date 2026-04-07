@@ -44,3 +44,6 @@ env/
 
 # Git worktrees
 .worktrees/
+
+# code-review-graph (local build artifact)
+.code-review-graph/
