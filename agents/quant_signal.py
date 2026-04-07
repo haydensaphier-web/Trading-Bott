@@ -928,6 +928,8 @@ class QuantSignalAgent:
 
             # Gate D: enforce min_signal_score — trades require confirming factors.
             score_gate = score >= min_score
+            if not score_gate:
+                skip_reason = f"Gate D: signal_score={score} < min_signal_score={min_score}"
 
         # ── Build signal ──────────────────────────────────────────────────────
         all_gates = trend_gate and volatility_gate and momentum_gate and score_gate

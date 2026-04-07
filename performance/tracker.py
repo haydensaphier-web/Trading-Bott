@@ -101,7 +101,7 @@ def _serialize_quant_signal(signal) -> dict | None:
         # Options flow flags
         "unusual_options_flow", "options_vol_oi_ratio", "pc_oi_ratio", "pc_oi_squeeze",
         # External confirmation flags
-        "sector_etf_aligned", "sector_etf_roc_1d", "sector_etf_roc_5d",
+        "breadth_weak", "sector_etf_aligned", "sector_etf_roc_1d", "sector_etf_roc_5d",
         "rs_divergence", "rs_vs_sector", "orb_confirmed", "orb_high", "orb_low",
         # Catalyst / timing
         "days_to_earnings", "earnings_blocked", "earnings_window",
@@ -949,13 +949,41 @@ class PerformanceTracker:
         else:
             correct = "bear"
 
+        # Map quant signal fields to alignment scores.
+        # trade["quant"] holds the serialized QuantSignal written at record_open().
+        quant = trade.get("quant") or {}
+
+        # technical ← DI+/DI- trend direction vs trade outcome
+        di_plus  = quant.get("di_plus")  or 0.0
+        di_minus = quant.get("di_minus") or 0.0
+        adx_val  = quant.get("adx")      or 25.0
+        di_direction = "bull" if di_plus > di_minus else "bear"
+        di_confidence = min(0.9, abs(di_plus - di_minus) / max(adx_val, 1.0))
+
+        # options ← unusual options flow (directional if detected, skip otherwise)
+        flow_strategy = action if quant.get("unusual_options_flow") else "skip"
+
+        # sentiment ← sector ETF alignment + breadth headwind
+        sector_score = (
+            (0.6  if quant.get("sector_etf_aligned") else 0.0) +
+            (-0.3 if quant.get("breadth_weak")       else 0.0)
+        )
+
+        # llm_analysis ← overall signal quality: was a high-scoring setup correct?
+        signal_score = quant.get("signal_score") or 0
+        min_score    = quant.get("min_signal_score") or 4
+        excess       = max(0, signal_score - min_score)
+        score_confidence = min(0.9, 0.3 + excess * 0.1)
+        # llm_analysis proxy: direction always matches trade action (buy_call=bull, buy_put=bear).
+        # Confidence scales with signal quality (score excess above min_signal_score).
+        # This slot tracks "did high-confidence setups win?" — not a live LLM prediction.
+        score_bias = "bull" if action == "buy_call" else "bear"
+
         alignment = {
-            "technical":    _tech_align(signals.get("tech_direction", "neutral"), correct,
-                                        signals.get("tech_confidence", 0.5)),
-            "sentiment":    _sentiment_align(signals.get("sentiment_score", 0.0), correct),
-            "llm_analysis": _llm_align(signals.get("llm_bias", "neutral"), correct,
-                                        signals.get("llm_confidence", 0.5)),
-            "options":      _options_align(signals.get("options_strategy", "skip"), correct),
+            "technical":    _tech_align(di_direction, correct, di_confidence),
+            "sentiment":    _sentiment_align(sector_score, correct),
+            "llm_analysis": _llm_align(score_bias, correct, score_confidence),
+            "options":      _options_align(flow_strategy, correct),
         }
 
         closed_count = sum(1 for t in self._trades if t["closed"])

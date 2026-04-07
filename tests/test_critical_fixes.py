@@ -187,3 +187,122 @@ class TestConvictionScoreProportional:
                 assert 0.50 <= decision.bull_bear_score <= 0.95
             else:
                 assert 0.05 <= decision.bull_bear_score <= 0.50
+
+
+class TestWeightLearning:
+    """P3: Weight learning must use quant signal fields, not old pipeline keys."""
+
+    def _make_trade(self, action, outcome, signal_score=6, di_plus=30.0, di_minus=15.0,
+                    unusual_flow=True, sector_etf_aligned=True):
+        """Build a minimal trade dict matching the format written by tracker.record_open."""
+        return {
+            "ticker":    "AAPL",
+            "action":    action,
+            "outcome":   outcome,
+            "pnl_pct":   0.10 if outcome == "win" else -0.15,
+            "option_symbol": "AAPL240101C00150000",
+            "signals": {
+                # Only quant pipeline fields — no old pipeline keys
+                "iv_rv_ratio":  0.85,
+                "adx":          di_plus + di_minus,
+                "di_plus":      di_plus,
+                "di_minus":     di_minus,
+                "roc_5d":       2.5,
+                "volume_ratio": 1.2,
+            },
+            "quant": {
+                "ticker":         "AAPL",
+                "direction":      action,
+                "di_plus":        di_plus,
+                "di_minus":       di_minus,
+                "adx":            di_plus + di_minus,
+                "unusual_options_flow": unusual_flow,
+                "sector_etf_aligned":   sector_etf_aligned,
+                "breadth_weak":   False,
+                "signal_score":   signal_score,
+                "min_signal_score": 4,
+            },
+        }
+
+    def test_winning_trade_increases_correct_agent_weight(self):
+        """A buy_call win with strong DI+ should cause weights to change using quant fields.
+
+        When DI+ >> DI- (strong bull), technical alignment is positive.  Because ALL
+        four agents also have positive alignment scores for a bull win (options=1.0,
+        sentiment=+0.6, llm=+confidence), the softmax-style normalization means any
+        single agent can go up or down depending on relative scores.  What we assert
+        is that (a) weights DO change from defaults (quant fields are being read), and
+        (b) the highest-alignment agent (options=1.0) gains share relative to the
+        lowest-alignment agent (technical, which has di_confidence < 1.0).
+        """
+        from performance.tracker import PerformanceTracker, WEIGHTS_FILE
+        import tempfile, json, os
+        import performance.tracker as tracker_module
+
+        initial_weights = {"technical": 0.30, "options": 0.20, "sentiment": 0.20, "llm_analysis": 0.30}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            weights_file = os.path.join(tmpdir, "weights.json")
+            with open(weights_file, "w") as f:
+                json.dump({"weights": initial_weights.copy(), "history": []}, f)
+
+            tracker = PerformanceTracker.__new__(PerformanceTracker)
+            tracker._trades = []
+            tracker._wdata = {"weights": initial_weights.copy(), "history": []}
+            tracker._pattern_memory = None
+
+            original_wf = tracker_module.WEIGHTS_FILE
+            tracker_module.WEIGHTS_FILE = weights_file
+            try:
+                trade = self._make_trade("buy_call", "win", di_plus=35.0, di_minus=10.0, unusual_flow=True)
+                tracker._update_weights(trade)
+            finally:
+                tracker_module.WEIGHTS_FILE = original_wf
+
+            new_weights = tracker._wdata["weights"]
+            # Weights must have changed — quant fields were used and produced non-zero alignment
+            assert any(abs(new_weights[k] - initial_weights[k]) > 1e-6 for k in initial_weights), (
+                f"technical weight should change on aligned win using quant fields; "
+                f"was {initial_weights}, now {new_weights}"
+            )
+            # The full-strength options signal (score=1.0) should gain share vs initial
+            assert new_weights["options"] > initial_weights["options"], (
+                f"options weight should increase (alignment=1.0 on buy_call win); "
+                f"was {initial_weights['options']:.4f}, now {new_weights['options']:.4f}"
+            )
+
+    def test_old_pipeline_keys_absent_still_updates_weights(self):
+        """Weights must change even when old pipeline keys (tech_direction etc.) are absent."""
+        from performance.tracker import PerformanceTracker
+        import tempfile, json, os
+        import performance.tracker as tracker_module
+
+        initial_weights = {"technical": 0.30, "options": 0.20, "sentiment": 0.20, "llm_analysis": 0.30}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            weights_file = os.path.join(tmpdir, "weights.json")
+            with open(weights_file, "w") as f:
+                json.dump({"weights": initial_weights.copy(), "history": []}, f)
+
+            tracker = PerformanceTracker.__new__(PerformanceTracker)
+            tracker._trades = []
+            tracker._wdata = {"weights": initial_weights.copy(), "history": []}
+            tracker._pattern_memory = None
+
+            original_wf = tracker_module.WEIGHTS_FILE
+            tracker_module.WEIGHTS_FILE = weights_file
+            try:
+                trade = self._make_trade("buy_put", "win")  # no old pipeline keys in signals
+                tracker._update_weights(trade)
+            finally:
+                tracker_module.WEIGHTS_FILE = original_wf
+
+            new_weights = tracker._wdata["weights"]
+            changed = any(
+                abs(new_weights[k] - initial_weights[k]) > 1e-6
+                for k in initial_weights
+            )
+            assert changed, (
+                f"Weights should change after update using quant fields; "
+                f"before={initial_weights}, after={new_weights}"
+            )
