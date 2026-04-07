@@ -2,21 +2,14 @@
 import pytest
 import os
 
-
-def make_pm(tmp_path):
-    """Helper: PatternMemory pointed at a tmp directory."""
-    import agents.pattern_memory as pm_mod
-    original = pm_mod._DB_PATH
-    pm_mod._DB_PATH = str(tmp_path / "pattern_store.db")
-    pm = pm_mod.PatternMemory()
-    yield pm
-    pm.close()
-    pm_mod._DB_PATH = original
+from agents.pattern_memory import PatternMemory
 
 
 @pytest.fixture
 def pm(tmp_path):
-    yield from make_pm(tmp_path)
+    pm = PatternMemory(db_path=str(tmp_path / "pattern_store.db"))
+    yield pm
+    pm.close()
 
 
 def test_build_fingerprint_deterministic(pm):
@@ -97,28 +90,20 @@ def test_decay_floor_applied_at_15_wins(pm):
 
 def test_record_outcome_handles_db_error_gracefully(tmp_path):
     """record_outcome must not raise even when DB is closed."""
-    import agents.pattern_memory as pm_mod
-    original = pm_mod._DB_PATH
-    pm_mod._DB_PATH = str(tmp_path / "pattern_store.db")
-    pm = pm_mod.PatternMemory()
+    pm = PatternMemory(db_path=str(tmp_path / "pattern_store.db"))
     pm.close()  # close DB then try to record — should not raise
     fp = pm.build_fingerprint("Tech", 30.0, 1.0, "normal", "bull", "buy_call")
     pm.record_outcome(fp, 0.10)  # no exception
-    pm_mod._DB_PATH = original
 
 
 def test_corrupt_db_recreated(tmp_path):
     """PatternMemory should recreate schema if DB file is corrupt."""
     db_path = tmp_path / "pattern_store.db"
     db_path.write_bytes(b"not a valid sqlite db")
-    import agents.pattern_memory as pm_mod
-    original = pm_mod._DB_PATH
-    pm_mod._DB_PATH = str(db_path)
-    pm = pm_mod.PatternMemory()  # should not raise
+    pm = PatternMemory(db_path=str(db_path))  # should not raise
     fp = pm.build_fingerprint("Tech", 30.0, 1.0, "normal", "bull", "buy_call")
     pm.record_outcome(fp, 0.10)
     pm.close()
-    pm_mod._DB_PATH = original
 
 
 def test_none_values_in_fingerprint(pm):
@@ -126,3 +111,11 @@ def test_none_values_in_fingerprint(pm):
     fp = pm.build_fingerprint(None, None, None, "normal", "unknown", "buy_call")
     assert isinstance(fp, str)
     assert len(fp) > 0
+
+
+def test_query_edge_returns_none_when_conn_closed(tmp_path):
+    """query_edge must return None when DB connection is closed."""
+    pm = PatternMemory(db_path=str(tmp_path / "pattern_store.db"))
+    pm.close()
+    fp = pm.build_fingerprint("Tech", 30.0, 1.0, "normal", "bull", "buy_call")
+    assert pm.query_edge(fp) is None

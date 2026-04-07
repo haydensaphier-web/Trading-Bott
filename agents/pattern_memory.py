@@ -44,10 +44,10 @@ _MIN_SAMPLES = 5
 
 class PatternMemory:
 
-    def __init__(self):
-        db_path = os.path.abspath(_DB_PATH)
-        os.makedirs(os.path.dirname(db_path), exist_ok=True)
-        self._conn: sqlite3.Connection | None = self._open(db_path)
+    def __init__(self, db_path: str | None = None):
+        resolved = os.path.abspath(db_path or _DB_PATH)
+        os.makedirs(os.path.dirname(resolved), exist_ok=True)
+        self._conn: sqlite3.Connection | None = self._open(resolved)
 
     # -- Public API -------------------------------------------------------------
 
@@ -116,7 +116,7 @@ class PatternMemory:
         if self._conn is None:
             return
         try:
-            win = 1 if pnl_pct > 0 else 0
+            win = 1 if pnl_pct > 0 else 0  # breakeven (0.0) counts as a loss
             row = self._conn.execute(
                 "SELECT win_count, loss_count, total_pnl, weighted_wins, weighted_total "
                 "FROM pattern_outcomes WHERE fingerprint=?",
@@ -164,6 +164,7 @@ class PatternMemory:
         try:
             conn = sqlite3.connect(db_path, check_same_thread=False)
             conn.execute(_CREATE_TABLE)
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.commit()
             return conn
         except sqlite3.DatabaseError:
@@ -172,6 +173,7 @@ class PatternMemory:
                 os.remove(db_path)
                 conn = sqlite3.connect(db_path, check_same_thread=False)
                 conn.execute(_CREATE_TABLE)
+                conn.execute("PRAGMA journal_mode=WAL")
                 conn.commit()
                 return conn
             except Exception as e:
