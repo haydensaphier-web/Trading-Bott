@@ -24,6 +24,7 @@ from config import config, ET
 from orchestrator import Orchestrator
 from agents.sector_selector import SectorSelectorAgent
 from performance.tracker import PerformanceTracker
+from agents.pattern_memory import PatternMemory as _PatternMemory
 from utils.logger import get_logger
 from utils.options import parse_occ_ticker
 
@@ -41,6 +42,8 @@ _hold_decisions: dict[str, str] = {}
 
 # Single tracker instance — persists across all scans in a session
 _tracker = PerformanceTracker()
+_pattern_memory = _PatternMemory()
+_tracker.set_pattern_memory(_pattern_memory)
 
 # Alpaca client singleton — shared by monitors to cancel stale orders
 _alpaca_client = AlpacaClient()
@@ -539,6 +542,7 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False, recommend_
         sector_label=sector.sector,
         breadth_weak=regime.breadth_weak,
         regime_obj=regime,
+        pattern_memory=_pattern_memory,
     )
     execution_agent = ExecutionAgent()
     alerts_agent = AlertsAgent()
