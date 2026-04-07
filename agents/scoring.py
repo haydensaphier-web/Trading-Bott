@@ -18,12 +18,15 @@ Returns:
   summary : 1-2 sentence plain-English explanation
 """
 
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from pydantic import BaseModel
 from agents.technical import TechnicalSignal
 from agents.options_signals import OptionsSignal
 from agents.sentiment import SentimentSignal
 from agents.llm_analysis import LLMSignal
+if TYPE_CHECKING:
+    from agents.orderflow import OrderFlowSignal
+    from agents.premarket import PremarketContext
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -53,42 +56,56 @@ def _build_perf_section(ctx: dict) -> str:
 
 
 SCORING_SYSTEM_TEMPLATE = """\
-You are a quantitative trading signal scorer. Compute a bull/bear conviction score (0.00–1.00).
+You are a quantitative options signal scorer. Your output is a probability-weighted bull/bear \
+conviction score that reflects whether expected value favors a long call, long put, or no trade.
 
-  0.00 = maximum bearish conviction
-  0.50 = neutral / no clear edge
-  1.00 = maximum bullish conviction
+  0.00 = maximum bearish conviction (strong put edge)
+  0.50 = neutral — no quantifiable edge, do not trade
+  1.00 = maximum bullish conviction (strong call edge)
 
-━━━ PRIMARY FACTOR: EMA200 TREND (most important single input) ━━━
-  Price ABOVE EMA200 = structural uptrend  → bias score bullish by at least +0.15
-  Price BELOW EMA200 = structural downtrend → bias score bearish by at least +0.15
-  Never give a score > 0.60 for a buy_call signal when price is below EMA200.
-  Never give a score < 0.40 for a buy_put signal when price is above EMA200.
+Think in distributions, not predictions. Score the *weight of evidence*, not the story.
 
-━━━ PATTERN CONFIRMATION (second most important) ━━━
-  CONFIRMED (price above neckline) = strong signal — treat as major confluence
-  PENDING   (price below neckline) = weak signal  — treat as potential only, minimal weight
-  A pending pattern must NOT score the same as a confirmed one.
+━━━ VOLATILITY FIRST — assess before direction ━━━
+  IV/HV < 1.0  (rank < 30):  premium is cheap → positive EV for buyers → lean toward full conviction
+  IV/HV 1.0–1.3 (rank 30–60): fair premium → direction must do the work
+  IV/HV > 1.3  (rank > 60):  premium drag — reduce conviction, require stronger signal alignment
+  IV rank > 75 for calls: overpaying, IV crush risk — cap bull score at 0.60
+  IV rank > 90 for puts: too rich even for fear plays — cap bear score at 0.42
 
-━━━ VOLATILITY REGIME ━━━
-  In high_vol or extreme regimes, require 1 additional confluence before trading.
-  Bias the score toward 0.50 (reduce conviction) in volatile markets.
-  RSI/MACD divergence detected → strong reversal signal, weight technical heavily
+━━━ PRIMARY FACTOR: EMA200 TREND ━━━
+  Price ABOVE EMA200 = structural uptrend  → bias +0.15 bull; score > 0.60 only with vol confirmation
+  Price BELOW EMA200 = structural downtrend → bias +0.15 bear; score < 0.40 only with vol confirmation
+  Never score > 0.60 for a buy_call when price is below EMA200.
+  Never score < 0.40 for a buy_put when price is above EMA200.
+
+━━━ PATTERN CONFIRMATION ━━━
+  CONFIRMED (price above neckline): strong signal — treat as major confluence, boost by +0.05
+  PENDING   (price below neckline): weak signal  — minimal weight, do not boost score
+  RSI/MACD divergence: strong reversal evidence — weight technical heavily
+
+━━━ VOLATILITY REGIME (market-wide) ━━━
+  high_vol / extreme: require 1 extra confluence; bias score toward 0.50 (reduce conviction)
+  normal: standard weighting applies
+
+━━━ SENTIMENT ━━━
+  Positive sentiment (score > 0) = bullish news flow → lean bullish
+  Negative sentiment (score < 0) = bearish news flow → lean bearish
+  Treat sentiment as a confirming indicator aligned with price direction.
 {perf_section}
-━━━ CURRENT ADAPTIVE WEIGHTS (learned from past outcomes — follow closely) ━━━
+━━━ CURRENT ADAPTIVE WEIGHTS (learned from live trade outcomes — follow these closely) ━━━
   LLM Price Action : {w_llm:.0%}
   Technical        : {w_tech:.0%}
   Sentiment        : {w_sent:.0%}
   Options Signals  : {w_opts:.0%}
 
 Fine-tune weights based on signal quality:
-  - Sentiment < 3 headlines → reduce sentiment weight by half
-  - IV rank > 60 → reduce options weight (premium distortion)
-  - RSI extreme (< 25 or > 75) → increase technical weight
-  - LLM confidence > 75% → increase LLM weight modestly
-  - Relative volume > 1.5x → increase technical weight (volume confirms)
-  - LLM says options_suitable=False → cap score at 0.45 (bull) or 0.55 (bear) max
-  - PENDING pattern with no volume confirmation → do not boost score
+  - Sentiment < 3 headlines → reduce sentiment weight by half (unreliable sample)
+  - IV rank > 60 → reduce options weight (premium distortion obscures directional signal)
+  - RSI extreme (< 25 or > 75) → increase technical weight (momentum extreme)
+  - LLM probability field present and > 0.60 → increase LLM weight modestly
+  - Relative volume > 1.5x → increase technical weight (volume confirms price action)
+  - LLM says options_suitable=False → cap score at 0.45 (bull) or 0.55 (bear)
+  - PENDING pattern with no volume → do not boost score
 
 Respond with valid JSON only — no markdown:
 {{
@@ -99,7 +116,7 @@ Respond with valid JSON only — no markdown:
     "sentiment": <float 0.0-1.0>,
     "llm_analysis": <float 0.0-1.0>
   }},
-  "summary": "<1-2 sentence explanation — lead with EMA200 trend and pattern status>"
+  "summary": "<1-2 sentences — lead with vol environment and EMA200 trend, end with primary risk>"
 }}
 """
 
@@ -162,10 +179,12 @@ class ScoringAgent:
         opts: OptionsSignal,
         sent: SentimentSignal,
         llm: LLMSignal,
+        flow: "Optional[OrderFlowSignal]" = None,
+        premarket: "Optional[PremarketContext]" = None,
     ) -> ScoreResult:
         """Compute weighted bull/bear score using Claude Haiku."""
         return self.score_with_context(
-            ticker, current_price, tech, opts, sent, llm,
+            ticker, current_price, tech, opts, sent, llm, flow=flow, premarket=premarket,
         )
 
     def score_with_context(
@@ -178,6 +197,8 @@ class ScoringAgent:
         llm: LLMSignal,
         vol_regime: str = "normal",
         perf_context: dict | None = None,
+        flow: "Optional[OrderFlowSignal]" = None,
+        premarket: "Optional[PremarketContext]" = None,
     ) -> ScoreResult:
         """
         Compute bull/bear score deterministically from weighted agent signals.
@@ -190,6 +211,7 @@ class ScoringAgent:
         # ── Deterministic score from weighted agent signals ────────────────
         score, component_scores = self._compute_deterministic_score(
             tech, opts, sent, llm, vol_regime, loss_streak,
+            flow=flow, premarket=premarket, ticker=ticker,
         )
 
         # ── Deterministic summary (no LLM call — score is already computed) ──
@@ -220,6 +242,9 @@ class ScoringAgent:
         llm: LLMSignal,
         vol_regime: str,
         loss_streak: int,
+        flow: "Optional[OrderFlowSignal]" = None,
+        premarket: "Optional[PremarketContext]" = None,
+        ticker: str = "",
     ) -> tuple[float, dict]:
         """
         Deterministic bull/bear score from weighted agent signals.
@@ -265,28 +290,30 @@ class ScoringAgent:
             # Volume confirms direction — push further from 0.5
             tech_s = tech_s + (tech_s - 0.5) * 0.1
 
-        # ── EMA200 structural bias (most important single factor) ──────────
-        ema200 = tech.indicators.get("ema200")
-        close = tech.indicators.get("close")
-        ema200_bias = 0.0
-        if ema200 and close:
-            if close > ema200:
-                ema200_bias = 0.15   # structural uptrend
-            else:
-                ema200_bias = -0.15  # structural downtrend
-
         # ── Sentiment component ────────────────────────────────────────────
-        sent_s = (sent.score + 1.0) / 2.0  # -1..1 → 0..1
+        sent_s = (sent.score + 1.0) / 2.0  # direct: -1..1 → 0..1
         # Low headline count → pull toward neutral (less reliable)
         if sent.headline_count < 3:
             sent_s = sent_s + (0.5 - sent_s) * 0.5
 
-        # ── LLM analysis component (confidence-weighted) ──────────────────
-        llm_s = 0.5
-        if llm.bias == "bull":
-            llm_s = 0.5 + llm.confidence * 0.5
-        elif llm.bias == "bear":
-            llm_s = 0.5 - llm.confidence * 0.5
+        # ── LLM analysis component ────────────────────────────────────────
+        # Use probability field when available (new prompt): maps P(move) directly.
+        # Fall back to bias/confidence for backward compatibility.
+        llm_prob = getattr(llm, "probability", None)
+        if llm_prob is not None:
+            # probability is P(≥3% move in bias direction); map to 0..1 score
+            if llm.bias == "bull":
+                llm_s = llm_prob          # high probability → bullish score
+            elif llm.bias == "bear":
+                llm_s = 1.0 - llm_prob    # high probability of downmove → bearish score
+            else:
+                llm_s = 0.5
+        else:
+            llm_s = 0.5
+            if llm.bias == "bull":
+                llm_s = 0.5 + llm.confidence * 0.5
+            elif llm.bias == "bear":
+                llm_s = 0.5 - llm.confidence * 0.5
 
         # LLM says options not suitable → cap conviction
         if not getattr(llm, "options_suitable", True):
@@ -298,9 +325,37 @@ class ScoringAgent:
             opts_s = 0.70
         elif opts.strategy == "buy_put":
             opts_s = 0.30
+        # Low IV rank → boost conviction (cheap premium = positive expected value edge)
+        if opts.iv_rank is not None and opts.iv_rank < 30:
+            opts_s = opts_s + (opts_s - 0.5) * 0.20  # 20% push further from neutral
+        elif opts.iv_rank is not None and opts.iv_rank < 45:
+            opts_s = opts_s + (opts_s - 0.5) * 0.10  # 10% push further from neutral
         # High IV rank → pull toward neutral (premium distortion)
         if opts.iv_rank is not None and opts.iv_rank > 60:
             opts_s = opts_s + (0.5 - opts_s) * 0.3
+
+        # ── VRP-based adjustment for option BUYERS ────────────────────────────
+        # For BUYERS (long call / long put):
+        #   vrp_ratio < 1.0  → IV < RV → options cheap vs actual moves → edge for buyers → boost
+        #   vrp_ratio > 1.5  → IV >> RV → options expensive → headwind for buyers → penalize
+        vrp_ratio = getattr(opts, "vrp_ratio", None)
+        if vrp_ratio is not None:
+            if vrp_ratio < 1.0:
+                # Options cheap vs realized vol — favorable entry for buyers (up to +15% push)
+                boost = min((1.0 - vrp_ratio) * 0.25, 0.15)
+                opts_s = opts_s + (opts_s - 0.5) * boost
+            elif vrp_ratio > 1.5:
+                # Options expensive vs realized vol — headwind for buyers (up to -12% pull)
+                penalty = min((vrp_ratio - 1.5) * 0.20, 0.12)
+                opts_s = opts_s - (opts_s - 0.5) * penalty
+        else:
+            # Backward-compat fallback: use iv_cheap / iv_rich flags
+            if getattr(opts, "iv_cheap", False):
+                opts_s = opts_s + (opts_s - 0.5) * 0.15
+            if getattr(opts, "iv_rich", False):
+                opts_s = opts_s - (opts_s - 0.5) * 0.15
+        # Clamp opts_s to [0.0, 1.0] after VRP adjustments
+        opts_s = max(0.0, min(1.0, opts_s))
 
         # ── Weighted combination ───────────────────────────────────────────
         component_scores = {
@@ -316,9 +371,6 @@ class ScoringAgent:
             + w.get("options", 0.20) * opts_s
         )
 
-        # Apply EMA200 structural bias
-        score += ema200_bias
-
         # ── Pattern confirmation adjustment ────────────────────────────────
         pattern = tech.indicators.get("bottom_pattern", "none")
         confirmed = tech.indicators.get("pattern_confirmed", False)
@@ -327,8 +379,7 @@ class ScoringAgent:
                 # Confirmed pattern = strong bullish signal
                 score = min(score + 0.05, 1.0)
             else:
-                # Pending pattern = weak, pull toward neutral
-                score = score + (0.5 - score) * 0.05
+                score = score * 0.85  # fixed 15% reduction from base, consistent regardless of score level
 
         # ── Volatility regime dampening ────────────────────────────────────
         if vol_regime in ("high_vol", "extreme"):
@@ -340,7 +391,61 @@ class ScoringAgent:
             bias_pct = min(0.05 * streak_above_2, 0.15)
             score = score + (0.50 - score) * bias_pct
 
-        score = round(max(0.0, min(1.0, score)), 4)
+        # ── Order flow modifier ─────────────────────────────────────────────
+        # Flow acts as a confirmation/contradiction overlay (max ±0.10).
+        # Regime-aware: in elevated/crisis, only confirmed flow counts.
+        # GEX regime: negative GEX (amplifies moves) strengthens flow signal.
+        if flow and flow.direction != "neutral":
+            trade_direction = "bull" if score > 0.5 else "bear"
+            flow_matches = flow.direction == trade_direction
+
+            # Base modifier from flow confidence
+            base_modifier = flow.confidence * 0.08  # 0–0.08
+
+            # GEX amplification bonus: negative GEX = moves amplified = edge stronger
+            if flow.gex_regime == "negative":
+                base_modifier = min(base_modifier + 0.02, 0.10)
+
+            # Only apply if regime threshold met (elevated/crisis require stronger flow)
+            if flow.regime_threshold_met:
+                if flow_matches:
+                    score += base_modifier    # flow confirms → boost conviction
+                else:
+                    score -= base_modifier    # flow contradicts → reduce conviction
+            elif flow.flow_available and flow.flow_imbalance is not None:
+                # Sub-threshold: apply 40% of modifier (partial confirmation)
+                partial = base_modifier * 0.40
+                if flow_matches:
+                    score += partial
+                else:
+                    score -= partial
+
+        # ── Pre-market alignment (max ±0.06) ────────────────────────────────
+        # Market tone and overnight gap from the 9:15 pre-market analysis.
+        # Confirms or dampens intraday conviction before the final rounding.
+        if premarket and premarket.available:
+            trade_dir = "bull" if score > 0.5 else "bear"
+
+            # ① Market-level tone (SPY/QQQ/IWM consensus): ±0.04
+            if premarket.market_tone == trade_dir:
+                score = min(score + 0.04, 1.0)
+            elif premarket.market_tone != "neutral":
+                score = max(score - 0.04, 0.0)
+
+            # ② Ticker overnight gap alignment: ±0.02
+            #    Gap > 0.5% in the trade direction → confirms momentum
+            #    Gap > 0.5% against trade direction → contradicts
+            gap = premarket.ticker_gaps.get(ticker, 0.0)
+            if gap > 0.005 and trade_dir == "bull":
+                score = min(score + 0.02, 1.0)
+            elif gap < -0.005 and trade_dir == "bear":
+                score = min(score + 0.02, 1.0)
+            elif abs(gap) > 0.005:
+                score = max(score - 0.02, 0.0)
+
+        # Clamp to (0.01, 0.99) — scores of exactly 0.0 or 1.0 are modifier artifacts,
+        # not genuine signal. The conviction gate handles the 0.42/0.58 thresholds.
+        score = round(max(0.01, min(0.99, score)), 4)
         return score, component_scores
 
     def _build_summary(

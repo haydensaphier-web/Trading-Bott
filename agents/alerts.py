@@ -17,18 +17,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from zoneinfo import ZoneInfo
-
 from agents.execution import ExecutionResult
 from broker.order_manager import TradeDecision
-from config import config
+from config import config, ET
 from utils.logger import get_logger
 
 _ALERTS_DIR = os.path.join(os.path.dirname(__file__), "..", "alerts")
 _LOG_FILE   = os.path.join(_ALERTS_DIR, "alerts_log.json")
 
 logger = get_logger(__name__)
-ET = ZoneInfo("America/New_York")
 
 
 @dataclass
@@ -172,6 +169,42 @@ class AlertsAgent:
             ],
         })
         self._send(subject, html)
+
+    def send_premarket_brief(self, regime, sector, context, dry_run: bool = False):
+        """Write a premarket_brief entry to the dashboard log (no email)."""
+        now = datetime.now(ET)
+        self._write_log({
+            "type":      "premarket_brief",
+            "timestamp": now.isoformat(),
+            "dry_run":   dry_run,
+            "regime": {
+                "regime":       regime.regime,
+                "spy_change":   regime.spy_change_pct,
+                "realized_vol": regime.realized_vol,
+                "reason":       regime.reason,
+                "skip_trading": regime.skip_trading,
+            },
+            "sector": {
+                "sector":    sector.sector,
+                "bias":      sector.bias,
+                "reasoning": sector.reasoning,
+                "n_tickers": len(sector.tickers),
+            },
+            "context": {
+                "available":      context.available,
+                "market_tone":    context.market_tone,
+                "spy_pm_change":  context.spy_pm_change,
+                "spy_bar_agg":    context.spy_bar_agg,
+                "sector_changes": context.sector_changes,
+                "ticker_gaps":    context.ticker_gaps,
+                "ticker_bar_agg": context.ticker_bar_agg,
+                "ticker_pm_vol":  context.ticker_pm_vol,
+            },
+        })
+        logger.info(
+            f"[AlertsAgent] Pre-market brief logged | "
+            f"tone={context.market_tone} | SPY={context.spy_pm_change:+.2%}"
+        )
 
     def send_sl_tp_alert(self, signals: list, dry_run: bool = False):
         actionable = [s for s in signals if s.action in ("stop", "target")]
@@ -393,6 +426,8 @@ class AlertsAgent:
             "spread_pct":       e.result.spread_pct,
             "contracts":        e.result.contracts,
             "total_cost":       e.result.total_cost,
+            "limit_price":      e.result.limit_price,
+            "order_id":         e.result.order_id,
             "reasoning":        e.decision.reasoning or "",
             "signals":          dict(e.decision.signals) if e.decision.signals else {},
         })

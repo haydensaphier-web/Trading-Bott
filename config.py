@@ -1,7 +1,10 @@
 import os
 from dotenv import load_dotenv
+from zoneinfo import ZoneInfo
 
 load_dotenv()
+
+ET = ZoneInfo("America/New_York")
 
 
 class Config:
@@ -14,16 +17,22 @@ class Config:
         t.strip() for t in os.getenv("WATCHLIST", "AAPL,MSFT,TSLA,SPY,QQQ").split(",")
     ]
 
-    MAX_POSITION_PCT: float = float(os.getenv("MAX_POSITION_PCT", "0.05"))
-    MAX_OPEN_POSITIONS: int = int(os.getenv("MAX_OPEN_POSITIONS", "5"))
+    MAX_POSITION_PCT: float = float(os.getenv("MAX_POSITION_PCT", "0.03"))  # 3% (tightened from 5%)
+    DAILY_LOSS_LIMIT_PCT: float = float(os.getenv("DAILY_LOSS_LIMIT_PCT", "0.025"))  # 2.5% daily loss → halt
 
     # Options-specific
-    MIN_DTE: int = 5
+    MIN_DTE: int = 10            # raised from 5 — theta destroys short-DTE options before thesis plays out
     MAX_DTE: int = 30
-    MAX_IV_RANK: float = 90.0  # absolute ceiling for early exit (only blocks calls; puts pass through)
-    MIN_AGENT_AGREEMENT: int = 2  # out of 4 sub-agents (with strong conviction required)
+    MAX_OPEN_POSITIONS: int = 10  # paper trading — maximise learning data
+    MAX_SECTOR_POSITIONS: int = 3  # max positions in same sector at once
 
-    # Claude models — Sonnet for orchestrator decisions, Haiku for cheap sub-tasks
+    # Quant signal gate defaults — overridden at runtime by statistical_engine learned values in risk_params.json
+    IV_RV_THRESHOLD: float = 1.20    # max IV/RV ratio — above = buying expensive vol, skip
+    ADX_THRESHOLD: float = 25.0      # min ADX — below = ranging market, directional options fail
+    ROC_THRESHOLD: float = 0.0       # min |5d ROC| — 0 means just needs correct direction
+    VOLUME_THRESHOLD: float = 0.8    # min volume ratio vs 20-day avg
+
+    # Claude models — Sonnet/Haiku kept for meta-analyst (not in trade path)
     CLAUDE_MODEL: str = "claude-sonnet-4-6"
     CLAUDE_FAST_MODEL: str = "claude-haiku-4-5-20251001"
 

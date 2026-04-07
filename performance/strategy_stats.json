@@ -1,0 +1,280 @@
+{
+  "generated_at": "2026-03-26T19:45:06.852300Z",
+  "n_trades": 52,
+  "insufficient_data": false,
+  "tests": {
+    "win_rate": {
+      "n": 52,
+      "wins": 14,
+      "win_rate": 0.2692,
+      "p_value": 0.0012,
+      "significant": "True",
+      "significance_stars": "**",
+      "ci_95": [
+        0.1557,
+        0.4102
+      ],
+      "interpretation": "Win rate is statistically different from random (50%)."
+    },
+    "mean_return": {
+      "n": 52,
+      "mean_pnl": -0.1912,
+      "median_pnl": -0.1472,
+      "std_pnl": 0.2395,
+      "t_statistic": -5.7577,
+      "p_value": 0.0,
+      "significant": "True",
+      "significance_stars": "***",
+      "bootstrap_ci_95": [
+        -0.2576,
+        -0.1278
+      ],
+      "interpretation": "Mean return (-19.1%) is significantly different from 0."
+    },
+    "expectancy": {
+      "expectancy_per_trade": -0.1912,
+      "profit_factor": 0.0862,
+      "payoff_ratio": 0.2341,
+      "avg_win": 0.067,
+      "avg_loss": -0.2863,
+      "breakeven_win_rate_needed": 0.8103,
+      "current_win_rate": 0.2692,
+      "edge_margin": -0.5411,
+      "expectancy_ci_95": [
+        -0.2576,
+        -0.1278
+      ],
+      "interpretation": "Positive expectancy (-19.1%/trade). Need 81% win rate to break even; currently at 27% (BELOW breakeven)."
+    },
+    "sharpe": {
+      "sharpe_ratio": -12.675,
+      "sortino_ratio": -14.8373,
+      "bootstrap_sharpe_ci_95": [
+        -17.4487,
+        -8.9406
+      ],
+      "sharpe_significant": "True",
+      "p_value": 0.0,
+      "interpretation": "Sharpe -12.68 (annualized). 95% CI [-17.45, -8.94]. Positive Sharpe is NOT yet statistically supported."
+    },
+    "kelly": {
+      "full_kelly_fraction": -2.853,
+      "half_kelly_fraction": -1.4265,
+      "quarter_kelly_fraction": -0.7133,
+      "win_rate": 0.2692,
+      "avg_win": 0.067,
+      "avg_loss": 0.2863,
+      "win_loss_odds": 0.2341,
+      "interpretation": "Full Kelly = -285.3% per trade. Half Kelly (recommended) = -142.7%. Negative Kelly \u2192 no edge at current win rate / payoff ratio."
+    },
+    "agents": {
+      "technical": {
+        "n": 48,
+        "spearman_r": -0.2152,
+        "spearman_p": 0.1419,
+        "spearman_significant": "False",
+        "spearman_stars": "ns",
+        "chi_square": {
+          "chi2": 0.0,
+          "p_value": 1.0,
+          "significant": "False",
+          "aligned_win_rate": 0.2368,
+          "anti_win_rate": 0.3
+        },
+        "avg_score_wins": 0.2225,
+        "avg_score_losses": 0.3317,
+        "interpretation": "technical: No significant correlation with P&L (r=-0.215, p=0.142). Chi-square ns: aligned trades win 24% vs anti-aligned 30% (\u0394=-6%)."
+      },
+      "sentiment": {
+        "n": 21,
+        "spearman_r": -0.277,
+        "spearman_p": 0.2241,
+        "spearman_significant": "False",
+        "spearman_stars": "ns",
+        "chi_square": {
+          "chi2": 0.1386,
+          "p_value": 0.7096,
+          "significant": "False",
+          "aligned_win_rate": 0.1875,
+          "anti_win_rate": 0.4
+        },
+        "avg_score_wins": 0.184,
+        "avg_score_losses": 0.405,
+        "interpretation": "sentiment: No significant correlation with P&L (r=-0.277, p=0.224). Chi-square ns: aligned trades win 19% vs anti-aligned 40% (\u0394=-21%)."
+      },
+      "llm_analysis": {
+        "n": 52,
+        "spearman_r": 0.0583,
+        "spearman_p": 0.6814,
+        "spearman_significant": "False",
+        "spearman_stars": "ns",
+        "chi_square": null,
+        "avg_score_wins": 0.7514,
+        "avg_score_losses": 0.7213,
+        "interpretation": "llm_analysis: No significant correlation with P&L (r=0.058, p=0.681)."
+      },
+      "options": {
+        "n": 49,
+        "spearman_r": 0.0573,
+        "spearman_p": 0.6958,
+        "spearman_significant": "False",
+        "spearman_stars": "ns",
+        "chi_square": {
+          "chi2": 0.0151,
+          "p_value": 0.9022,
+          "significant": "False",
+          "aligned_win_rate": 0.2,
+          "anti_win_rate": 0.2821
+        },
+        "avg_score_wins": -0.6923,
+        "avg_score_losses": -0.5556,
+        "interpretation": "options: No significant correlation with P&L (r=0.057, p=0.696). Chi-square ns: aligned trades win 20% vs anti-aligned 28% (\u0394=-8%)."
+      }
+    },
+    "conviction_buckets": {
+      "buckets": {
+        "very_bear": {
+          "n": 18,
+          "mean_pnl": -0.2198,
+          "win_rate": 0.2778
+        },
+        "bear": {
+          "n": 6,
+          "mean_pnl": -0.1274,
+          "win_rate": 0.5
+        },
+        "neutral": {
+          "n": 1,
+          "mean_pnl": -0.3333,
+          "win_rate": 0.0
+        },
+        "bull": {
+          "n": 3,
+          "mean_pnl": -0.1312,
+          "win_rate": 0.0
+        },
+        "very_bull": {
+          "n": 24,
+          "mean_pnl": -0.1873,
+          "win_rate": 0.25
+        }
+      },
+      "kruskal_wallis": null,
+      "spearman_score_vs_pnl": {
+        "r": 0.0791,
+        "p": 0.5772,
+        "significant": "False"
+      },
+      "interpretation": "Conviction score does NOT significantly predict trade outcome \u2014 review scoring calibration."
+    },
+    "call_vs_put": {
+      "calls": {
+        "n": 28,
+        "mean_pnl": -0.1865,
+        "win_rate": 0.2143
+      },
+      "puts": {
+        "n": 24,
+        "mean_pnl": -0.1967,
+        "win_rate": 0.3333
+      },
+      "mann_whitney": {
+        "statistic": 319.0,
+        "p_value": 0.762,
+        "significant": "False",
+        "significance_stars": "ns"
+      },
+      "interpretation": "Calls avg -18.6% vs Puts avg -19.7%. No significant difference between call and put performance."
+    },
+    "iv_rank": {
+      "n": 51,
+      "spearman_r": 0.0954,
+      "spearman_p": 0.5053,
+      "significant": "False",
+      "significance_stars": "ns",
+      "low_vs_high_iv_split": null,
+      "interpretation": "IV rank has NO significant correlation with P&L (r=0.095, p=0.505). "
+    },
+    "scan_time": {
+      "scan_windows": {
+        "09:45": {
+          "n": 11,
+          "mean_pnl": -0.2222,
+          "win_rate": 0.2727
+        },
+        "10:15": {
+          "n": 5,
+          "mean_pnl": -0.3786,
+          "win_rate": 0.2
+        },
+        "11:00": {
+          "n": 8,
+          "mean_pnl": -0.2272,
+          "win_rate": 0.25
+        },
+        "12:15": {
+          "n": 11,
+          "mean_pnl": -0.1812,
+          "win_rate": 0.3636
+        },
+        "13:15": {
+          "n": 7,
+          "mean_pnl": -0.1043,
+          "win_rate": 0.4286
+        },
+        "14:00": {
+          "n": 10,
+          "mean_pnl": -0.1063,
+          "win_rate": 0.1
+        }
+      },
+      "kruskal_wallis": {
+        "statistic": 5.2999,
+        "p_value": 0.3804,
+        "significant": "False",
+        "significance_stars": "ns"
+      },
+      "interpretation": "No significant difference across scan time windows."
+    },
+    "rsi_regime": {
+      "regimes": {
+        "neutral": {
+          "n": 39,
+          "mean_pnl": -0.2011,
+          "win_rate": 0.2821
+        },
+        "oversold": {
+          "n": 4,
+          "mean_pnl": -0.2806,
+          "win_rate": 0.25
+        },
+        "overbought": {
+          "n": 8,
+          "mean_pnl": -0.0998,
+          "win_rate": 0.25
+        }
+      },
+      "kruskal_wallis": {
+        "statistic": 1.2415,
+        "p_value": 0.5375,
+        "significant": "False",
+        "significance_stars": "ns"
+      },
+      "interpretation": "RSI regime at entry does NOT significantly affect outcome."
+    },
+    "ema200_filter": {
+      "aligned_n": 51,
+      "violated_n": 0,
+      "aligned_mean_pnl": -0.1915,
+      "aligned_win_rate": 0.2745,
+      "interpretation": "EMA200-aligned trades: 51 (-19.1% avg). No EMA200-violating trades found (filter working)."
+    }
+  },
+  "actionable_signals": [
+    "CRITICAL: Win rate is significantly BELOW 50% \u2014 strategy is losing money systematically.",
+    "CRITICAL: Win rate (27%) is BELOW breakeven (81%). Edge margin: -54.1%.",
+    "Kelly criterion: NEGATIVE \u2014 current win/loss profile has no mathematical edge.",
+    "Conviction score (bull_bear_score) does NOT significantly predict P&L \u2014 scoring calibration review recommended."
+  ],
+  "grade": "F"
+}

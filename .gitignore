@@ -41,3 +41,9 @@ env/
 .vscode/
 .idea/
 *.swp
+
+# Git worktrees
+.worktrees/
+
+# code-review-graph (local build artifact)
+.code-review-graph/

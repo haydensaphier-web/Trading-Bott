@@ -17,31 +17,50 @@ No LLM calls. Every decision is rule-based and auditable.
 
 from datetime import date, datetime
 from typing import Optional
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 from pydantic import BaseModel, Field
 
 from broker.alpaca_client import AlpacaClient
 from broker.order_manager import TradeDecision
+from data.market_data import MarketDataClient
 from data.options_chain import OptionsChainClient
-from config import config
+from performance.entry_context import EntryContextStore
+from config import config, ET
 from utils.logger import get_logger
+from utils.options import parse_occ_ticker
 
 logger = get_logger(__name__)
-
-ET = ZoneInfo("America/New_York")
 
 # ── Execution parameters ───────────────────────────────────────────────────────
 TARGET_DELTA          = 0.35   # Ideal delta for strike selection (slightly OTM)
 DELTA_TOLERANCE       = 0.15   # Accept deltas in [TARGET - tol, TARGET + tol]
-MIN_PREMIUM           = 0.20   # Skip contracts priced below $0.20/share ($20/contract)
+
+
+def regime_adjusted_delta(base_delta: float = TARGET_DELTA, regime: str = "normal", spy_trend: str = "unknown") -> float:
+    """
+    Adjust target delta based on market regime and SPY trend.
+    Higher regime risk → go further OTM (smaller delta) for safety.
+    """
+    if regime == "crisis":
+        multiplier = 0.50   # much further OTM — extreme caution
+    elif regime == "elevated" and spy_trend == "bear":
+        multiplier = 0.50   # bear + high vol → smallest delta
+    elif regime == "elevated":
+        multiplier = 0.65   # high vol → further OTM
+    elif spy_trend == "bear":
+        multiplier = 0.85   # bear trend but normal vol → slightly conservative
+    else:
+        multiplier = 1.0    # normal bull — standard target
+    adjusted = max(base_delta * multiplier, 0.25)  # floor at 0.25 — below this liquidity vanishes
+    return round(adjusted, 3)
+MIN_PREMIUM           = 0.50   # Skip contracts priced below $0.50/share ($50/contract)
 MAX_CONTRACTS         = 10     # Hard cap regardless of portfolio size
-MIN_DTE               = 5
+MIN_DTE               = 5      # Reverted from 10 — allow weeklies for data collection
 MAX_DTE               = 30
-MAX_BID_ASK_SPREAD_PCT = 0.10  # Hard limit: reject if (ask-bid)/mid > 10% — reduces round-trip friction
-MIN_OPEN_INTEREST     = 200    # Minimum open interest for liquidity
-MIN_DAILY_VOLUME      = 50     # Minimum daily volume (contracts traded today)
+MAX_BID_ASK_SPREAD_PCT = 0.10  # Reverted from 0.08 — original spread limit
+MIN_OPEN_INTEREST     = 200    # Reverted from 500 — original liquidity floor
+MIN_DAILY_VOLUME      = 50     # Reverted from 100 — original volume floor
 
 
 class ExecutionResult(BaseModel):
@@ -62,6 +81,7 @@ class ExecutionResult(BaseModel):
     spread_pct: Optional[float] = None             # bid/ask spread as % of midpoint
     score: float = 0.0                   # trade quality score (0-100)
     limit_price: Optional[float] = None
+    order_id: Optional[str] = None
     rejection_reason: Optional[str] = None
     timestamp: datetime = Field(default_factory=lambda: datetime.now(ET))
 
@@ -98,14 +118,22 @@ class ExecutionAgent:
             dist = abs(abs(result.delta) - TARGET_DELTA)
             score += max(0.0, 30.0 * (1 - dist / TARGET_DELTA))
 
-        # Value score — delta per dollar spent (higher = better leverage)
-        # A $1.50 contract with 0.35 delta beats a $4.00 contract with 0.40 delta
+        # Value score — reward delta per dollar (leverage efficiency).
+        # Higher delta/premium = better expected return per dollar at risk.
+        # A 0.35-delta option at $0.80 (dpm=0.44) beats a 0.40-delta at $5.00 (dpm=0.08).
         if result.delta is not None and result.premium_per_contract:
-            cost_per_contract = result.premium_per_contract  # already in cents * 100
-            if cost_per_contract > 0:
-                delta_per_dollar = abs(result.delta) / (cost_per_contract / 100)
-                # Typical range: 0.05 (expensive) to 0.50 (cheap/good leverage)
-                score += min(25.0, delta_per_dollar * 80)
+            mid = result.premium_per_contract / 100  # convert cents to dollars
+            if mid > 0:
+                dpm = abs(result.delta) / mid  # delta per dollar
+                if dpm >= 0.50:
+                    score += 25   # excellent leverage
+                elif dpm >= 0.35:
+                    score += 18
+                elif dpm >= 0.20:
+                    score += 10
+                elif dpm >= 0.10:
+                    score += 4
+                # dpm < 0.10: very expensive relative to delta, 0 pts
 
         # DTE score — 7-21 DTE sweet spot (enough time without overpaying for theta)
         # Gentle falloff: 5-6 DTE = ok, 22-30 DTE = ok but less ideal
@@ -158,17 +186,24 @@ class ExecutionAgent:
             result.success = False
             result.rejection_reason = "Cannot place — missing symbol or contract count"
             return result
-        placed = self._place_order(result.option_symbol, result.contracts)
+        placed = self._place_order(result.option_symbol, result.contracts, limit_price=result.limit_price)
         result.success = placed
         if not placed:
             result.action = "rejected"
             result.rejection_reason = "Order submission failed — see logs"
+        else:
+            self._write_entry_context(result)
         return result
 
     # ── Public entry point ────────────────────────────────────────────────────
 
     def execute(
-        self, decision: TradeDecision, dry_run: bool = False, size_multiplier: float = 1.0
+        self,
+        decision: TradeDecision,
+        dry_run: bool = False,
+        size_multiplier: float = 1.0,
+        regime: str = "normal",
+        spy_ema200_trend: str = "unknown",
     ) -> ExecutionResult:
         """
         Main execution pipeline:
@@ -181,24 +216,8 @@ class ExecutionAgent:
             return ExecutionResult(ticker=ticker, action="skip", success=False,
                                    rejection_reason=decision.reasoning)
 
-        # 0. Bull/bear conviction gate — require strong score alignment with trade direction
-        score = decision.bull_bear_score
-        if decision.action == "buy_call" and score < 0.58:
-            reason = (
-                f"Weak bull conviction: score={score:.2f} (need ≥0.58 for calls). "
-                f"Score reflects insufficient directional alignment across agents."
-            )
-            logger.warning(f"[ExecutionAgent] {ticker}: REJECTED — {reason}")
-            return ExecutionResult(ticker=ticker, action="rejected", success=False,
-                                   rejection_reason=reason)
-        if decision.action == "buy_put" and score > 0.42:
-            reason = (
-                f"Weak bear conviction: score={score:.2f} (need ≤0.42 for puts). "
-                f"Score reflects insufficient directional alignment across agents."
-            )
-            logger.warning(f"[ExecutionAgent] {ticker}: REJECTED — {reason}")
-            return ExecutionResult(ticker=ticker, action="rejected", success=False,
-                                   rejection_reason=reason)
+        # Conviction gate removed — quant gates in QuantSignalAgent replace it.
+        # Direction validation is done upstream; if we reach here the signal passed.
 
         # 1. Pre-trade validation
         ok, reason = self._validate(ticker)
@@ -209,7 +228,13 @@ class ExecutionAgent:
 
         # 2. Contract selection from live options chain
         direction = "call" if decision.action == "buy_call" else "put"
-        contract = self._select_contract(ticker, direction, decision)
+        adj_delta = regime_adjusted_delta(TARGET_DELTA, regime, spy_ema200_trend)
+        if adj_delta != TARGET_DELTA:
+            logger.info(
+                f"[ExecutionAgent] {ticker}: regime-adjusted delta {TARGET_DELTA}→{adj_delta} "
+                f"(regime={regime}, spy_trend={spy_ema200_trend})"
+            )
+        contract = self._select_contract(ticker, direction, decision, target_delta=adj_delta)
 
         if contract is None:
             reason = (
@@ -269,31 +294,80 @@ class ExecutionAgent:
         )
 
         result.score = self.score_result(result)
-        result.limit_price = round(contract["midpoint"] * 1.02, 2)
-        logger.info(f"[ExecutionAgent] {ticker}: limit_price=${result.limit_price:.2f}")
+        # Use midpoint as limit price — no markup. Midpoint is fair value.
+        result.limit_price = round(contract["midpoint"], 2)
+        logger.info(f"[ExecutionAgent] {ticker}: limit_price=${result.limit_price:.2f} (midpoint)")
 
         if dry_run:
             logger.info(f"[ExecutionAgent] DRY RUN — order NOT submitted (score={result.score:.1f})")
             return result
 
-        # 4. Place order
-        placed = self._place_order(contract["symbol"], contracts)
-        result.success = placed
-        if not placed:
+        # 4. Place order — use limit at midpoint
+        order_id = self._place_order(contract["symbol"], contracts, limit_price=result.limit_price)
+        result.success = order_id is not None
+        result.order_id = order_id
+        if order_id is None:
             result.action = "rejected"
             result.rejection_reason = "Order submission failed — see logs"
+        else:
+            self._write_entry_context(result)
         return result
+
+    # ── Entry context helpers ─────────────────────────────────────────────────
+
+    def _write_entry_context(self, result: ExecutionResult) -> None:
+        """
+        Persist an entry snapshot to EntryContextStore.
+        Wrapped in try/except — a failure here must never abort a trade.
+        """
+        try:
+            if not result.option_symbol:
+                return
+            underlying = parse_occ_ticker(result.option_symbol)
+            try:
+                underlying_price = MarketDataClient().get_latest_price(underlying)
+            except Exception:
+                underlying_price = None
+
+            direction = "call" if result.action == "buy_call" else "put"
+            option_entry_price = (
+                round(result.premium_per_contract / 100, 4)
+                if result.premium_per_contract is not None
+                else None
+            )
+            context = {
+                "symbol": result.option_symbol,
+                "underlying": underlying,
+                "direction": direction,
+                "entry_time": result.timestamp.isoformat(),
+                "underlying_entry_price": underlying_price,
+                "option_entry_price": option_entry_price,
+                "entry_delta": abs(result.delta) if result.delta is not None else None,
+                "entry_theta": result.theta,
+                "entry_vega": result.vega,
+                "entry_gamma": result.gamma,
+                "dte_at_entry": result.dte,
+            }
+            EntryContextStore().write(result.option_symbol, context)
+            logger.info(
+                f"[ExecutionAgent] Entry context saved for {result.option_symbol} "
+                f"(underlying={underlying}, price={underlying_price})"
+            )
+        except Exception as exc:
+            logger.warning(f"[ExecutionAgent] Failed to write entry context: {exc}")
 
     # ── Validation ────────────────────────────────────────────────────────────
 
     def _validate(self, ticker: str) -> tuple[bool, str]:
         """Run all pre-trade checks. Returns (ok, rejection_reason)."""
 
-        open_count = self._alpaca.get_open_position_count()
-        if open_count >= config.MAX_OPEN_POSITIONS:
-            return False, f"Max positions reached ({open_count}/{config.MAX_OPEN_POSITIONS})"
-
         positions = self._alpaca.get_open_positions()
+
+        # Hard cap: max open positions (from config.MAX_OPEN_POSITIONS, default 10).
+        MAX_CONCURRENT = config.MAX_OPEN_POSITIONS
+        if len(positions) >= MAX_CONCURRENT:
+            return False, f"Max concurrent positions reached ({len(positions)}/{MAX_CONCURRENT})"
+
         if any(ticker in pos.symbol for pos in positions):
             return False, f"Duplicate position already open for {ticker}"
 
@@ -310,6 +384,7 @@ class ExecutionAgent:
         ticker: str,
         direction: str,
         decision: TradeDecision,
+        target_delta: float = TARGET_DELTA,
     ) -> Optional[dict]:
         """
         Fetch live chain and select best liquid contract by target delta.
@@ -371,9 +446,9 @@ class ExecutionAgent:
             if (r["midpoint"] > 0 and r["bid"] > 0 and r["ask"] > 0) else 1.0,
             axis=1,
         )
-        liquid_pool = pool[pool["spread_pct"] <= MAX_BID_ASK_SPREAD_PCT]
-        # Fall back to full pool only if liquidity filter removes everything
-        pool = liquid_pool if not liquid_pool.empty else pool
+        pool = pool[pool["spread_pct"] <= MAX_BID_ASK_SPREAD_PCT]
+        # No fallback — if no contracts meet spread requirement, reject the ticker.
+        # Illiquid contracts have 15%+ round-trip friction which destroys P&L.
         if pool.empty:
             return None
 
@@ -385,9 +460,9 @@ class ExecutionAgent:
         if has_greeks:
             pool = pool.dropna(subset=["delta"])
             if direction == "put":
-                pool["_dist"] = (pool["delta"].abs() - TARGET_DELTA).abs()
+                pool["_dist"] = (pool["delta"].abs() - target_delta).abs()
             else:
-                pool["_dist"] = (pool["delta"] - TARGET_DELTA).abs()
+                pool["_dist"] = (pool["delta"] - target_delta).abs()
 
             # Only accept deltas within tolerance band
             tight_pool = pool[pool["_dist"] <= DELTA_TOLERANCE]
@@ -395,9 +470,9 @@ class ExecutionAgent:
                 # Widen within the DTE-filtered pool (NOT the full chain)
                 pool = dte_filtered_pool.dropna(subset=["delta"])
                 if direction == "put":
-                    pool["_dist"] = (pool["delta"].abs() - TARGET_DELTA).abs()
+                    pool["_dist"] = (pool["delta"].abs() - target_delta).abs()
                 else:
-                    pool["_dist"] = (pool["delta"] - TARGET_DELTA).abs()
+                    pool["_dist"] = (pool["delta"] - target_delta).abs()
             else:
                 pool = tight_pool
 
@@ -448,10 +523,11 @@ class ExecutionAgent:
 
     # ── Order placement ───────────────────────────────────────────────────────
 
-    def _place_order(self, symbol: str, contracts: int) -> bool:
+    def _place_order(self, symbol: str, contracts: int, limit_price: float | None = None) -> str | None:
         try:
-            self._alpaca.place_option_order(symbol=symbol, qty=contracts, side="buy")
-            return True
+            order = self._alpaca.place_option_order(symbol=symbol, qty=contracts, side="buy",
+                                                    limit_price=limit_price)
+            return str(order.id)
         except Exception as e:
             logger.error(f"[ExecutionAgent] Order failed for {symbol}: {e}")
-            return False
+            return None

@@ -1,540 +1,660 @@
+"""
+Orchestrator — Pure Quant Pipeline
+====================================
+Replaces the LLM-based multi-agent voting system with deterministic quant gates.
+
+New flow per ticker:
+  1. Fetch OHLCV (260 days) + options chain
+  2. QuantSignalAgent: Gate A (IV/RV) + Gate B (ADX/trend) + Gate C (momentum)
+  3. All three gates must pass → TradeDecision(buy_call | buy_put)
+  4. Any gate fails → TradeDecision(skip)
+  5. Sector concentration check (max 2 per sector)
+  6. Rank survivors by IV/RV ratio (cheapest vol = strongest edge)
+  7. ExecutionAgent places orders for top N
+
+LLM is no longer in the trade path. MetaAnalystAgent runs nightly separately.
+"""
+
 import asyncio
-import json
-import time
+import json as _json
+import os
 from datetime import date
 from typing import Optional
-import anthropic
-from agents.technical import TechnicalAgent, TechnicalSignal
-from agents.options_signals import OptionsSignalsAgent, OptionsSignal
-from agents.sentiment import SentimentAgent, SentimentSignal
-from agents.llm_analysis import LLMAnalysisAgent, LLMSignal
-from agents.scoring import ScoringAgent
+
+from agents.quant_signal import QuantSignalAgent, QuantSignal, SECTOR_ETF_MAP, TICKER_SECTOR_MAP
+from agents.execution import ExecutionAgent, ExecutionResult
+from agents.alerts import AlertsAgent
+from agents.pattern_memory import PatternMemory as _PatternMemory
 from broker.order_manager import TradeDecision
 from data.market_data import MarketDataClient
 from data.options_chain import OptionsChainClient
-from config import config
+from config import config, ET
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-_cache: dict = {}  # ticker -> (timestamp, TradeDecision)
-
-ORCHESTRATOR_SYSTEM = """\
-You are an expert options trading orchestrator. Your job is to synthesize signals from 4 specialized \
-sub-agents and make a final single-leg options trade decision.
-
-Rules:
-- ONLY trade single-leg options: buy_call or buy_put. No spreads, no straddles, no condors.
-- Trade options with 5-30 days to expiry (DTE) — find the best-priced contract in that window
-- Maximum 5% of portfolio per trade
-- Prefer the best-priced contract (highest delta per dollar) across the 5-30 DTE range
-- IV rank is RELATIVE to the stock's own historical volatility (IV/HV ratio), not absolute
-- For CALLS: skip if IV rank > 75 — buying calls in high IV = overpaying, IV crush kills you
-- For PUTS: skip only if IV rank > 90 — high IV often coincides with fear/selloffs, puts benefit from the move
-- Use the IV/HV ratio to gauge if options are cheap (<1.0), fair (1.0-1.3), or expensive (>1.3)
-- Require at least 2 of 4 sub-agents to be directionally aligned, with at least 1 having strong conviction (>65% confidence or clear signal)
-- Volume confirmation strengthens conviction — a breakout without volume should lower confidence, but don't skip solely on low volume if other signals are strong
-- EMA200 is the primary trend filter: do NOT buy calls below EMA200 or puts above EMA200
-- Pattern PENDING (price below neckline) is weak — do not trade on pending patterns alone
-- Always provide clear reasoning for your decision
-
-Respond with valid JSON only — no markdown, no explanation outside JSON:
-{
-  "action": "buy_call" | "buy_put" | "skip",
-  "ticker": "<ticker>",
-  "strike": <float or null>,
-  "expiry": "<YYYY-MM-DD or null>",
-  "contracts": <int, default 1>,
-  "option_symbol": "<OCC symbol or null>",
-  "reasoning": "<clear explanation of decision>"
-}
-"""
-
-ORCHESTRATOR_USER_TEMPLATE = """\
-Ticker: {ticker}
-Current Price: ${current_price:.2f}
-Analysis Date: {today}
-
-=== SUB-AGENT SIGNALS ===
-
-[1] Technical Analysis:
-  Direction: {tech_direction} | Confidence: {tech_confidence:.0%}
-  RSI={rsi:.1f} | MACD hist={macd:.4f} | EMA20={ema20:.2f} | EMA50={ema50:.2f}
-  Price vs EMA50: {price_vs_ema50} | Price vs VWAP: {price_vs_vwap} (VWAP=${vwap:.2f})
-  Relative Volume: {rv:.2f}x avg | ATR: {atr_pct:.2f}% of price
-  Chart Pattern: {bottom_pattern}{bottom_detail}
-  Divergence: RSI={rsi_divergence} | MACD={macd_divergence} | Head/Shoulders={hs_pattern}
-  Volatility Regime: {vol_regime}
-  Weekly  S/R: support=${weekly_support} | resistance=${weekly_resistance}
-  Monthly S/R: support=${monthly_support} | resistance=${monthly_resistance}
-  Confluences ({confluence_count}): {confluences}
-
-[2] Options Signals:
-  Strategy: {options_strategy}
-  IV Rank: {iv_rank:.1f} (relative to stock's own historical vol)
-  Current IV: {current_iv} | Historical Vol: {historical_vol} | IV/HV Ratio: {iv_hv_ratio}
-  Put/Call Ratio: {pc_ratio}
-  Max Pain: ${max_pain}
-  Suggested Strike: ${suggested_strike}
-  Expiry: {expiry}
-  Greeks: Δ={delta} Γ={gamma} Θ={theta} ν={vega}
-  Reasoning: {options_reasoning}
-
-[3] Sentiment:
-  Score: {sentiment_score:.2f} (-1=very bearish, 0=neutral, 1=very bullish)
-  Summary: {sentiment_summary}
-  Headlines analyzed: {headline_count}
-
-[4] LLM Price Action Analysis:
-  Bias: {llm_bias} | Confidence: {llm_confidence:.0%}
-  Pattern: {llm_pattern}
-  Analysis: {llm_analysis}
-  Key Levels: {key_levels}
-  Options Suitability: {options_suitable} — {options_note}
-
-=== DECISION ===
-Based on the above signals, make a final single-leg trade decision (buy_call | buy_put | skip).
-Trade when 2+ agents align directionally with conviction. Volume strengthens the signal but don't skip solely on low volume.
-No trades on pending patterns alone. Bias toward TRADING when signals align — skipping everything is not profitable.
-"""
+# ── Instance-level cache (not module-level — prevents stale decisions across scans) ──
+_CACHE_TTL_SECONDS = 55   # just under 1 minute — one scan's worth
 
 
-def _compute_quant_prescore(tech_signal, options_signal) -> float:
-    """
-    Fast quantitative pre-score using only deterministic agent signals.
-    No LLM calls. Used to decide whether to escalate to LLM agents.
+class ScanResult:
+    """Result object returned by run_watchlist — backward compatible with main.py."""
 
-    Returns 0.0–1.0 where:
-      < 0.43 = clear bearish signal → worth analyzing with LLM
-      > 0.57 = clear bullish signal → worth analyzing with LLM
-      0.43–0.57 = neutral zone → skip, LLM won't change outcome
-    """
-    # Technical component (weighted 55%)
-    tech_s = 0.5
-    if tech_signal.direction == "bull":
-        tech_s = 0.5 + tech_signal.confidence * 0.5
-    elif tech_signal.direction == "bear":
-        tech_s = 0.5 - tech_signal.confidence * 0.5
+    def __init__(self):
+        self.decisions: list[TradeDecision] = []
+        self.execution_results: list[ExecutionResult] = []
+        self.signals: dict[str, QuantSignal] = {}    # ticker → QuantSignal
+        self.quant_signals: dict[str, QuantSignal] = {}  # A3: full QuantSignal for trade record enrichment
+        self.tabpfn_predictions: dict[str, dict] = {}    # ticker → TabPFN prediction dict (shadow)
+        self.skipped: list[dict] = []                # [{ticker, reason}]
+        self.placed: int = 0
+        self.scan_time: str = ""
 
-    # RSI extremes
-    rsi = tech_signal.indicators.get("rsi", 50)
-    if rsi < 25:
-        tech_s = min(tech_s + 0.06, 1.0)
-    elif rsi > 75:
-        tech_s = max(tech_s - 0.06, 0.0)
-
-    # EMA200 structural bias
-    ema200 = tech_signal.indicators.get("ema200")
-    close  = tech_signal.indicators.get("close")
-    ema200_bias = 0.0
-    if ema200 and close:
-        if close > ema200:
-            ema200_bias = 0.12
-        elif close < ema200:
-            ema200_bias = -0.12
-        # else: price at EMA200 → no bias
-
-    # Options component (weighted 45%)
-    opts_s = 0.5
-    if options_signal.strategy == "buy_call":
-        opts_s = 0.70
-    elif options_signal.strategy == "buy_put":
-        opts_s = 0.30
-
-    score = 0.55 * tech_s + 0.45 * opts_s + ema200_bias
-    return round(max(0.0, min(1.0, score)), 3)
+    def to_alert_lines(self) -> list[str]:
+        lines = []
+        for r in self.execution_results:
+            if r.success:
+                lines.append(
+                    f"✅ {r.ticker} {r.action.upper()} | "
+                    f"strike=${r.strike} exp={r.expiry} DTE={r.dte} "
+                    f"Δ={r.delta} prem=${r.premium_per_contract/100:.2f} "
+                    f"contracts={r.contracts} cost=${r.total_cost:.0f}"
+                )
+        for s in self.skipped[:5]:   # show top 5 skips
+            lines.append(f"— {s['ticker']}: {s['reason']}")
+        return lines
 
 
 class Orchestrator:
-    def __init__(self, weights: dict | None = None):
-        self._claude = anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY)
+    """
+    Pure quant orchestrator. No LLM in trade path.
+
+    Constructor signature kept backward-compatible with main.py callers:
+      Orchestrator(weights, premarket_context, spy_ema200_trend, sector_label)
+    Unused params (weights, premarket_context) are accepted but ignored.
+    """
+
+    def __init__(
+        self,
+        weights: dict | None = None,
+        premarket_context=None,
+        spy_ema200_trend: str = "unknown",
+        sector_label: str | None = None,
+        breadth_weak: bool = False,
+        regime_obj=None,
+        pattern_memory=None,
+    ):
         self._market_data = MarketDataClient()
         self._options_chain = OptionsChainClient()
-        self._technical = TechnicalAgent()
-        self._options_signals = OptionsSignalsAgent()
-        self._sentiment = SentimentAgent()
-        self._llm_analysis = LLMAnalysisAgent()
-        self._scoring = ScoringAgent(weights=weights)
+        self._quant = QuantSignalAgent()
+        self._execution = ExecutionAgent()
+        self._alerts = AlertsAgent()
+        self._spy_ema200_trend = spy_ema200_trend
+        self._sector_label = sector_label
+        self._breadth_weak = breadth_weak
+        self._regime_obj = regime_obj
+        self._cache: dict = {}             # instance-level — clears each scan
+        self._etf_cache: dict = {}         # sector ETF OHLCV, refreshed each scan
+        self._earnings_cache: dict = {}    # ticker → days_to_earnings, refreshed daily
+        self._earnings_cache_date: str = ""
+        self._full_signal_cache: dict[str, QuantSignal] = {}  # A3: full QuantSignal per ticker
+        self._ohlcv_cache: dict = {}       # TabPFN: reuse bars fetched in analyze_ticker
+        self._pattern_memory = pattern_memory  # PatternMemory | None
 
-    async def analyze_ticker(self, ticker: str) -> TradeDecision:
+    # ── Public API ────────────────────────────────────────────────────────────
+
+    async def analyze_ticker(self, ticker: str, regime: str = "normal") -> TradeDecision:
         """
-        Analyze ticker with a tiered LLM cost-gate:
-
-        Tier 1 (free): tech + options — deterministic quant agents
-        Tier 2 (cheap): sentiment risk filter — only keyword scan, no LLM unless red flag
-        Tier 3 (Haiku): LLM price action — only if quant score clears pre-filter
-        Tier 4 (Sonnet): orchestrator decision — only for strong quant candidates
-
-        This reduces LLM cost by ~70% vs. running the full pipeline on every ticker.
+        Analyze a single ticker through quant gates.
+        Returns a TradeDecision (buy_call | buy_put | skip).
         """
-        # Check cache — skip re-analysis if ticker was analyzed within 5 minutes
-        if ticker in _cache:
-            cached_time, cached_decision = _cache[ticker]
-            if time.time() - cached_time < 60:
-                logger.info(f"[Orchestrator] {ticker}: returning cached result (age={time.time() - cached_time:.0f}s)")
-                return cached_decision
+        import time
+        now = time.time()
 
-        logger.info(f"[Orchestrator] Analyzing {ticker}...")
+        # Instance-level cache (55s TTL — prevents double-analysis within same scan)
+        if ticker in self._cache:
+            ts, cached = self._cache[ticker]
+            if now - ts < _CACHE_TTL_SECONDS:
+                logger.debug(f"[Orchestrator] {ticker}: cache hit")
+                return cached
 
-        # ── Tier 1: Deterministic quant agents (no LLM) ───────────────────────
-        ohlcv = await asyncio.to_thread(self._market_data.get_ohlcv, ticker)
-        current_price = float(ohlcv["close"].iloc[-1])
-        chain = await asyncio.to_thread(self._options_chain.get_chain, ticker)
-
-        tech_signal, options_signal = await asyncio.gather(
-            asyncio.to_thread(self._technical.run, ticker, ohlcv),
-            asyncio.to_thread(self._options_signals.run, ticker, chain, current_price, ohlcv),
-        )
-
-        # Early exit: extremely high IV blocks LLM calls
-        iv_extremely_high = (
-            options_signal.iv_rank is not None
-            and options_signal.iv_rank > config.MAX_IV_RANK
-            and options_signal.strategy != "buy_put"
-        )
-        if iv_extremely_high:
-            iv_detail = ""
-            if options_signal.current_iv and options_signal.historical_vol:
-                iv_detail = (
-                    f" (IV={options_signal.current_iv:.0%} vs HV={options_signal.historical_vol:.0%}, "
-                    f"IV/HV={options_signal.iv_hv_ratio:.2f})"
-                )
-            logger.info(
-                f"[Orchestrator] {ticker}: IV rank {options_signal.iv_rank} > "
-                f"{config.MAX_IV_RANK}{iv_detail} — skipping LLM agents"
-            )
-            return TradeDecision(
-                action="skip",
-                ticker=ticker,
-                reasoning=(
-                    f"IV rank {options_signal.iv_rank:.0f} exceeds {config.MAX_IV_RANK:.0f} "
-                    f"threshold{iv_detail} — premium too expensive to buy calls"
-                ),
-            )
-
-        # Early exit: EMA200 hard gate — apply before spending any LLM tokens
-        ema200 = tech_signal.indicators.get("ema200")
-        if ema200:
-            both_neutral = (
-                tech_signal.direction == "neutral"
-                and options_signal.strategy in ("skip", None)
-            )
-            if both_neutral:
-                logger.info(
-                    f"[Orchestrator] {ticker}: both tech+options neutral — skipping LLM agents"
-                )
-                return TradeDecision(
-                    action="skip",
-                    ticker=ticker,
-                    reasoning="Tech and options both neutral — no directional edge for LLM to act on",
-                )
-
-        # Quantitative pre-filter: compute preliminary score from quant signals only
-        # Only escalate to LLM if quant signals suggest a possible trade
-        quant_score = _compute_quant_prescore(tech_signal, options_signal)
-        if 0.43 <= quant_score <= 0.57:
-            logger.info(
-                f"[Orchestrator] {ticker}: quant_score={quant_score:.3f} in neutral zone "
-                f"[0.43, 0.57] — skipping LLM agents (no edge)"
-            )
-            return TradeDecision(
-                action="skip",
-                ticker=ticker,
-                reasoning=(
-                    f"Quant pre-filter: score={quant_score:.3f} in neutral zone. "
-                    f"Tech={tech_signal.direction}({tech_signal.confidence:.0%}), "
-                    f"options={options_signal.strategy}"
-                ),
-            )
-
-        # ── Tier 2: Sentiment risk filter (keyword-first, cheap) ──────────────
-        sentiment_signal = await asyncio.to_thread(self._sentiment.run, ticker)
-
-        # Hard block: binary event risk (earnings, FDA, M&A)
-        if sentiment_signal.blocks_trade:
-            logger.info(
-                f"[Orchestrator] {ticker}: BLOCKED by sentiment risk filter — "
-                f"{sentiment_signal.summary}"
-            )
-            return TradeDecision(
-                action="skip",
-                ticker=ticker,
-                reasoning=f"Event risk block: {sentiment_signal.summary}",
-            )
-
-        # ── Tier 3: LLM price action analysis (Haiku) ────────────────────────
-        llm_signal = await asyncio.to_thread(self._llm_analysis.run, ticker, ohlcv)
-
-        # ── Tier 4: Scoring (deterministic) + Sonnet orchestrator ─────────────
-        decision, score_result = await asyncio.gather(
-            asyncio.to_thread(
-                self._call_orchestrator,
-                ticker, current_price,
-                tech_signal, options_signal, sentiment_signal, llm_signal,
-            ),
-            asyncio.to_thread(
-                self._scoring.score,
-                ticker, current_price,
-                tech_signal, options_signal, sentiment_signal, llm_signal,
-            ),
-        )
-
-        decision.bull_bear_score = score_result.score
-        decision.score_summary   = score_result.summary
-
-        # ── Agent agreement hard gate ─────────────────────────────────────────
-        # If 3+ of 4 agents disagree with the trade direction, block it.
-        # This prevents the orchestrator LLM from overriding strong consensus.
-        if decision.action in ("buy_call", "buy_put"):
-            trade_direction = "bull" if decision.action == "buy_call" else "bear"
-            agents_agree = 0
-            agents_total = 0
-
-            # Technical
-            if tech_signal.direction != "neutral":
-                agents_total += 1
-                if tech_signal.direction == trade_direction:
-                    agents_agree += 1
-
-            # Sentiment
-            if abs(sentiment_signal.score) >= 0.1:
-                agents_total += 1
-                sent_dir = "bull" if sentiment_signal.score > 0 else "bear"
-                if sent_dir == trade_direction:
-                    agents_agree += 1
-
-            # LLM analysis
-            if llm_signal.bias != "neutral":
-                agents_total += 1
-                if llm_signal.bias == trade_direction:
-                    agents_agree += 1
-
-            # Options
-            if options_signal.strategy not in ("skip", "sell_spread", None):
-                agents_total += 1
-                opts_dir = "bull" if options_signal.strategy == "buy_call" else "bear"
-                if opts_dir == trade_direction:
-                    agents_agree += 1
-
-            agents_disagree = agents_total - agents_agree
-            if agents_total >= 3 and agents_disagree >= 3:
-                logger.info(
-                    f"[Orchestrator] {ticker}: BLOCKED — {agents_disagree}/{agents_total} "
-                    f"agents disagree with {decision.action}. Original: {decision.reasoning[:80]}"
-                )
-                decision.action = "skip"
-                decision.reasoning = (
-                    f"Agent agreement gate: {agents_disagree} of {agents_total} agents "
-                    f"disagree with {trade_direction} direction — blocking trade. "
-                    f"Original: {decision.reasoning[:120]}"
-                )
-
-        # ── EMA200 trend alignment filter ──────────────────────────────────────
-        # Only trade with the primary trend. Counter-trend options trades are a
-        # leading cause of losses — this is a hard rule, not a suggestion.
-        ema200 = tech_signal.indicators.get("ema200")
-        if ema200 and decision.action in ("buy_call", "buy_put"):
-            if decision.action == "buy_call" and current_price < ema200:
-                logger.info(
-                    f"[Orchestrator] {ticker}: EMA200 filter — overriding to skip "
-                    f"(buy_call in downtrend: ${current_price:.2f} < EMA200 ${ema200:.2f})"
-                )
-                decision.action   = "skip"
-                decision.reasoning = (
-                    f"EMA200 trend filter: price ${current_price:.2f} is below EMA200 "
-                    f"${ema200:.2f} — buying calls in a downtrend is counter-trend. "
-                    f"Original signal: {decision.reasoning[:120]}"
-                )
-            elif decision.action == "buy_put" and current_price > ema200:
-                logger.info(
-                    f"[Orchestrator] {ticker}: EMA200 filter — overriding to skip "
-                    f"(buy_put in uptrend: ${current_price:.2f} > EMA200 ${ema200:.2f})"
-                )
-                decision.action   = "skip"
-                decision.reasoning = (
-                    f"EMA200 trend filter: price ${current_price:.2f} is above EMA200 "
-                    f"${ema200:.2f} — buying puts in an uptrend is counter-trend. "
-                    f"Original signal: {decision.reasoning[:120]}"
-                )
-
-        decision.signals = {
-            # ── Technical ──
-            "tech_direction":    tech_signal.direction,
-            "tech_confidence":   tech_signal.confidence,
-            "tech_close":        tech_signal.indicators.get("close"),
-            "tech_rsi":          tech_signal.indicators.get("rsi"),
-            "tech_macd":         tech_signal.indicators.get("macd_histogram"),
-            "tech_ema20":        tech_signal.indicators.get("ema20"),
-            "tech_ema50":        tech_signal.indicators.get("ema50"),
-            "tech_ema200":       tech_signal.indicators.get("ema200"),
-            "tech_vwap":         tech_signal.indicators.get("vwap"),
-            "tech_above_vwap":   tech_signal.indicators.get("above_vwap", False),
-            "tech_rv":           tech_signal.indicators.get("rv"),
-            "tech_atr_pct":      tech_signal.indicators.get("atr_pct"),
-            "tech_pattern":      tech_signal.indicators.get("bottom_pattern", "none"),
-            "tech_pattern_conf": tech_signal.indicators.get("pattern_confirmed", False),
-            "tech_confluences":  tech_signal.indicators.get("confluences", []),
-            "tech_vol_regime":      tech_signal.indicators.get("vol_regime", "normal"),
-            "tech_rsi_divergence":  tech_signal.indicators.get("rsi_divergence", "none"),
-            "tech_macd_divergence": tech_signal.indicators.get("macd_divergence", "none"),
-            "tech_hs_pattern":      tech_signal.indicators.get("hs_pattern", "none"),
-            # ── Sentiment ──
-            "sentiment_score":   sentiment_signal.score,
-            "sentiment_summary": sentiment_signal.summary,
-            "sentiment_themes":  sentiment_signal.key_themes,
-            # ── LLM Analysis ──
-            "llm_bias":              llm_signal.bias,
-            "llm_confidence":        llm_signal.confidence,
-            "llm_pattern":           llm_signal.pattern,
-            "llm_analysis":          llm_signal.analysis,
-            "llm_key_levels":        llm_signal.key_levels,
-            "llm_options_suitable":  llm_signal.options_suitable,
-            "llm_options_note":      llm_signal.options_note,
-            # ── Options ──
-            "options_strategy":  options_signal.strategy,
-            "options_iv_rank":   options_signal.iv_rank,
-            "options_current_iv":    options_signal.current_iv,
-            "options_historical_vol": options_signal.historical_vol,
-            "options_iv_hv_ratio":   options_signal.iv_hv_ratio,
-            "options_pc_ratio":  options_signal.put_call_ratio,
-            "options_max_pain":  options_signal.max_pain,
-            "options_iv_skew":   options_signal.iv_skew,
-            "options_reasoning": options_signal.reasoning,
-        }
-        _cache[ticker] = (time.time(), decision)
-        return decision
-
-    def _call_orchestrator(
-        self,
-        ticker: str,
-        current_price: float,
-        tech: TechnicalSignal,
-        opts: OptionsSignal,
-        sent: SentimentSignal,
-        llm: LLMSignal,
-    ) -> TradeDecision:
-        tech_close = tech.indicators.get("close", current_price)
-        tech_ema50 = tech.indicators.get("ema50", current_price)
-        vwap = tech.indicators.get("vwap", current_price)
-        price_vs_ema50 = "above" if tech_close > tech_ema50 else "below"
-        price_vs_vwap = "above" if tech.indicators.get("above_vwap", False) else "below"
-        bottom_pattern = tech.indicators.get("bottom_pattern", "none")
-        bottom_level = tech.indicators.get("bottom_level")
-        bottom_neckline = tech.indicators.get("bottom_neckline")
-        bottom_detail = (
-            f" — support=${bottom_level}, neckline=${bottom_neckline}"
-            if bottom_pattern != "none" else ""
-        )
-        confluences = tech.indicators.get("confluences", [])
-
-        user_prompt = ORCHESTRATOR_USER_TEMPLATE.format(
-            ticker=ticker,
-            current_price=current_price,
-            today=date.today().isoformat(),
-            tech_direction=tech.direction,
-            tech_confidence=tech.confidence,
-            rsi=tech.indicators.get("rsi", 50),
-            macd=tech.indicators.get("macd_histogram", 0),
-            ema20=tech.indicators.get("ema20", current_price),
-            ema50=tech_ema50,
-            price_vs_ema50=price_vs_ema50,
-            vwap=vwap,
-            price_vs_vwap=price_vs_vwap,
-            rv=tech.indicators.get("rv", 1.0),
-            atr_pct=tech.indicators.get("atr_pct", 0.0),
-            bottom_pattern=bottom_pattern,
-            bottom_detail=bottom_detail,
-            confluence_count=len(confluences),
-            confluences=", ".join(confluences) if confluences else "none",
-            weekly_support=tech.indicators.get("weekly_support", "N/A"),
-            weekly_resistance=tech.indicators.get("weekly_resistance", "N/A"),
-            monthly_support=tech.indicators.get("monthly_support", "N/A"),
-            monthly_resistance=tech.indicators.get("monthly_resistance", "N/A"),
-            options_strategy=opts.strategy,
-            iv_rank=opts.iv_rank,
-            current_iv=f"{opts.current_iv:.0%}" if opts.current_iv else "N/A",
-            historical_vol=f"{opts.historical_vol:.0%}" if opts.historical_vol else "N/A",
-            iv_hv_ratio=f"{opts.iv_hv_ratio:.2f}" if opts.iv_hv_ratio else "N/A",
-            pc_ratio=opts.put_call_ratio or "N/A",
-            max_pain=opts.max_pain or "N/A",
-            suggested_strike=opts.suggested_strike or "N/A",
-            expiry=opts.expiry or "N/A",
-            delta=f"{opts.delta:+.3f}" if opts.delta is not None else "N/A",
-            gamma=f"{opts.gamma:.5f}" if opts.gamma is not None else "N/A",
-            theta=f"{opts.theta:+.3f}" if opts.theta is not None else "N/A",
-            vega=f"{opts.vega:.3f}" if opts.vega is not None else "N/A",
-            options_reasoning=opts.reasoning,
-            rsi_divergence=tech.indicators.get("rsi_divergence", "none"),
-            macd_divergence=tech.indicators.get("macd_divergence", "none"),
-            hs_pattern=tech.indicators.get("hs_pattern", "none"),
-            vol_regime=tech.indicators.get("vol_regime", "normal"),
-            sentiment_score=sent.score,
-            sentiment_summary=sent.summary,
-            headline_count=sent.headline_count,
-            llm_bias=llm.bias,
-            llm_confidence=llm.confidence,
-            llm_pattern=llm.pattern,
-            llm_analysis=llm.analysis,
-            key_levels=llm.key_levels,
-            options_suitable=llm.options_suitable,
-            options_note=llm.options_note or "N/A",
-        )
-
+        # Fetch OHLCV (400 calendar days → ~280 trading bars, required for valid EMA200)
         try:
-            message = self._claude.messages.create(
-                model=config.CLAUDE_MODEL,
-                max_tokens=450,
-                system=ORCHESTRATOR_SYSTEM,
-                messages=[{"role": "user", "content": user_prompt}],
-            )
-            raw = message.content[0].text.strip()
-            from utils.json_repair import repair_json
-            data = repair_json(raw)
-
-            expiry_str = data.get("expiry")
-            expiry = date.fromisoformat(expiry_str) if expiry_str else None
-
-            decision = TradeDecision(
-                action=data.get("action", "skip"),
-                ticker=ticker,
-                strike=data.get("strike"),
-                expiry=expiry,
-                contracts=int(data.get("contracts", 1)),
-                option_symbol=data.get("option_symbol"),
-                reasoning=data.get("reasoning", ""),
-            )
-            logger.info(
-                f"[Orchestrator] {ticker}: {decision.action} | {decision.reasoning[:80]}..."
-            )
+            ohlcv = await asyncio.to_thread(self._market_data.get_ohlcv, ticker, 400)
+            self._ohlcv_cache[ticker] = ohlcv  # TabPFN reuse
+        except Exception as e:
+            logger.warning(f"[Orchestrator] {ticker}: OHLCV fetch failed — {e}")
+            decision = TradeDecision(action="skip", ticker=ticker,
+                                     reasoning=f"OHLCV fetch error: {e}")
+            self._cache[ticker] = (now, decision)
             return decision
 
+        # Fetch options chain
+        try:
+            chain = await asyncio.to_thread(
+                self._options_chain.get_chain, ticker,
+                min_dte=config.MIN_DTE, max_dte=config.MAX_DTE
+            )
         except Exception as e:
-            logger.error(f"[Orchestrator] Failed to get decision for {ticker}: {e}")
-            return TradeDecision(
+            logger.warning(f"[Orchestrator] {ticker}: options chain fetch failed — {e}")
+            chain = None
+
+        # Load current risk params for dynamic thresholds
+        risk_params = self._load_risk_params()
+
+        # Fetch intraday bars for ORB (non-fatal if unavailable)
+        intraday = None
+        try:
+            intraday = await asyncio.to_thread(self._market_data.get_intraday, ticker)
+        except Exception as exc:
+            logger.debug("[Orchestrator] %s: intraday fetch unavailable — %s", ticker, exc)
+
+        # Resolve sector ETF data and earnings from caches
+        sector_etf_ohlcv = self._get_sector_etf_ohlcv(ticker)
+        days_to_earn = self._earnings_cache.get(ticker)
+
+        # Run quant signal
+        signal = self._quant.run(
+            ticker=ticker,
+            ohlcv=ohlcv,
+            options_chain=chain if chain is not None else _empty_chain(),
+            spy_trend=self._spy_ema200_trend,
+            regime=regime,
+            sector=self._sector_label,
+            scan_time=self.scan_time,
+            risk_params=risk_params,
+            sector_etf_ohlcv=sector_etf_ohlcv,
+            intraday_bars=intraday,
+            days_to_earnings=days_to_earn,
+            breadth_weak=self._breadth_weak,
+            regime_obj=self._regime_obj,
+        )
+
+        # Store full QuantSignal for A3 — trade record enrichment
+        if signal.direction in ("buy_call", "buy_put"):
+            self._full_signal_cache[ticker] = signal
+
+        # Build TradeDecision
+        if signal.direction in ("buy_call", "buy_put"):
+            iv_str = f"{signal.iv_rv_ratio:.2f}" if signal.iv_rv_ratio is not None else "n/a"
+            factors = [
+                f for f, v in [
+                    ("52W", signal.breakout_52w), ("SQZ", signal.bb_squeeze_fired),
+                    ("DIV", signal.rsi_divergence), ("MACD", signal.macd_accelerating),
+                    ("UOF", signal.unusual_options_flow), ("ORB", signal.orb_confirmed),
+                    ("ETF", signal.sector_etf_aligned), ("RS↑", signal.rs_divergence),
+                    ("EARN", signal.earnings_window),
+                ] if v
+            ]
+            rs_str = f"{signal.rs_vs_sector:+.3f}" if signal.rs_vs_sector is not None else "n/a"
+            reasoning = (
+                f"score={signal.signal_score}/{signal.min_signal_score} "
+                f"[{','.join(factors) or 'base'}] | "
+                f"ADX={signal.adx:.1f} DI+={signal.di_plus:.1f} DI-={signal.di_minus:.1f} | "
+                f"IV/RV={iv_str} | ROC5={signal.roc_5d:+.2f}% | Vol={signal.volume_ratio:.2f}x | "
+                f"RS={rs_str}"
+            )
+            decision = TradeDecision(
+                action=signal.direction,
+                ticker=ticker,
+                reasoning=reasoning,
+                bull_bear_score=0.70 if signal.direction == "buy_call" else 0.30,
+                signals={
+                    "iv_rv_ratio":    signal.iv_rv_ratio,
+                    "adx":            signal.adx,
+                    "di_plus":        signal.di_plus,
+                    "di_minus":       signal.di_minus,
+                    "roc_5d":         signal.roc_5d,
+                    "roc_10d":        signal.roc_10d,
+                    "volume_ratio":   signal.volume_ratio,
+                    "price_vs_ema200_pct": signal.price_vs_ema200_pct,
+                    "rv":             signal.rv,
+                    "iv":             signal.iv,
+                    "regime":         regime,
+                    "spy_trend":      self._spy_ema200_trend,
+                    "current_price":  signal.price,
+                },
+            )
+        else:
+            decision = TradeDecision(
                 action="skip",
                 ticker=ticker,
-                reasoning=f"Orchestrator error: {e}",
+                reasoning=signal.skip_reason,
             )
 
-    async def run_watchlist(self, watchlist: list[str]) -> list[TradeDecision]:
-        """Analyze all tickers and return trade decisions."""
+        self._cache[ticker] = (now, decision)
+        return decision
 
-        async def _analyze_with_timeout(ticker: str) -> TradeDecision:
-            try:
-                return await asyncio.wait_for(self.analyze_ticker(ticker), timeout=90)
-            except asyncio.TimeoutError:
-                logger.warning(f"[Orchestrator] {ticker}: timed out after 90s — skipping")
-                return TradeDecision(action="skip", ticker=ticker, reasoning="Analysis timed out after 90s")
+    async def run_watchlist(
+        self,
+        tickers: list[str],
+        dry_run: bool = False,
+        regime: str = "normal",
+        size_multiplier: float = 1.0,
+        opening_scan: bool = False,
+        scan_time: str = "",
+        regime_obj=None,
+    ) -> ScanResult:
+        """
+        Run full quant scan over a list of tickers.
+        Identical return structure to old Orchestrator for main.py compatibility.
+        """
+        result = ScanResult()
+        result.scan_time = scan_time
+        if regime_obj is not None:
+            self._regime_obj = regime_obj
 
-        tasks = [_analyze_with_timeout(ticker) for ticker in watchlist]
+        logger.info(
+            f"[Orchestrator] Scan start | {len(tickers)} tickers | "
+            f"regime={regime} spy_trend={self._spy_ema200_trend} dry_run={dry_run}"
+        )
+
+        # Pre-fetch sector ETF data (one batch call for all ETFs needed)
+        await asyncio.to_thread(self._prefetch_etf_data, tickers)
+
+        # Pre-fetch earnings calendar (once daily, cached)
+        await asyncio.to_thread(self._prefetch_earnings, tickers)
+
+        # Analyze all tickers concurrently
+        self.scan_time = scan_time  # make available to analyze_ticker for volume time-normalization
+        tasks = [self.analyze_ticker(t, regime=regime) for t in tickers]
         decisions = await asyncio.gather(*tasks, return_exceptions=True)
 
-        valid = []
-        for ticker, result in zip(watchlist, decisions):
-            if isinstance(result, Exception):
-                logger.error(f"[Orchestrator] {ticker} analysis failed: {result}")
-                valid.append(TradeDecision(action="skip", ticker=ticker, reasoning=str(result)))
-            else:
-                valid.append(result)
+        # Collect tradeable decisions + attach QuantSignal for context
+        candidates: list[tuple[TradeDecision, QuantSignal]] = []
+        risk_params = self._load_risk_params()
 
-        return valid
+        for ticker, dec in zip(tickers, decisions):
+            if isinstance(dec, Exception):
+                logger.warning(f"[Orchestrator] {ticker}: analysis raised {dec}")
+                result.skipped.append({"ticker": ticker, "reason": str(dec)})
+                continue
+
+            if dec.action == "skip":
+                result.skipped.append({"ticker": ticker, "reason": dec.reasoning})
+                continue
+
+            # ── Pattern memory gate ───────────────────────────────────────────
+            if self._pattern_memory is not None:
+                full_sig = self._full_signal_cache.get(ticker)
+                if full_sig is not None:
+                    fp = _PatternMemory.build_fingerprint(
+                        sector=full_sig.sector,
+                        adx=full_sig.adx,
+                        iv_rv_ratio=full_sig.iv_rv_ratio,
+                        regime=regime,
+                        spy_trend=self._spy_ema200_trend,
+                        direction=dec.action,
+                    )
+                    edge = self._pattern_memory.query_edge(fp)
+                    if edge is not None and edge["win_rate"] < 0.35 and edge["sample_count"] >= 10:
+                        reason = (
+                            f"Pattern gate: {edge['win_rate']:.0%} win rate "
+                            f"on {edge['sample_count']} similar setups"
+                        )
+                        logger.warning("[Orchestrator] %s: blocked by pattern gate -- %s", ticker, reason)
+                        result.skipped.append({"ticker": ticker, "reason": reason})
+                        continue
+            # ── End pattern gate ──────────────────────────────────────────────
+
+            # Reconstruct QuantSignal for ranking (from cached signals dict)
+            cached_signal = self._get_cached_signal(ticker)
+            candidates.append((dec, cached_signal))
+            result.decisions.append(dec)
+            # A3: store full signal for the caller to pass to tracker
+            full_sig = self._full_signal_cache.get(ticker)
+            if full_sig:
+                result.quant_signals[ticker] = full_sig
+
+        # B4: log all gate-pass events for direction accuracy tracking
+        signal_log_entries = []
+        for dec, sig in candidates:
+            if sig and hasattr(sig, "direction") and sig.direction in ("buy_call", "buy_put"):
+                signal_log_entries.append(
+                    _build_signal_log_entry(sig, scan_time=scan_time, regime=regime)
+                )
+        if signal_log_entries:
+            _append_signal_log(signal_log_entries)
+
+        if not candidates:
+            logger.info("[Orchestrator] No tradeable signals this scan.")
+            return result
+
+        # ── TabPFN shadow predictions (non-blocking, 10s timeout) ──────────────
+        await self._run_tabpfn_predictions(candidates, result, scan_time)
+
+        # Sector concentration guard (max MAX_SECTOR_POSITIONS per sector)
+        candidates = self._apply_sector_cap(candidates)
+
+        # Rank by IV/RV ratio (cheapest vol = strongest edge first)
+        candidates.sort(key=lambda x: (x[1].iv_rv_ratio or 99.0))
+
+        logger.info(
+            f"[Orchestrator] {len(candidates)} candidate(s) after sector cap | "
+            f"top: {[d.ticker for d, _ in candidates[:5]]}"
+        )
+
+        # Execute (subject to position cap from ExecutionAgent)
+        for decision, signal in candidates:
+            exec_result = await asyncio.to_thread(
+                self._execution.execute,
+                decision,
+                dry_run,
+                size_multiplier,
+                regime,
+                self._spy_ema200_trend,
+            )
+            result.execution_results.append(exec_result)
+            if exec_result.success:
+                result.placed += 1
+                if signal:
+                    result.signals[decision.ticker] = signal
+                logger.info(
+                    f"[Orchestrator] ✅ {decision.ticker}: {decision.action} | "
+                    f"symbol={exec_result.option_symbol} cost=${exec_result.total_cost:.0f}"
+                )
+
+        # Fire alerts (non-blocking)
+        try:
+            await asyncio.to_thread(
+                self._alerts.send_scan_summary,
+                result.execution_results,
+                result.skipped,
+                dry_run=dry_run,
+            )
+        except Exception as e:
+            logger.warning(f"[Orchestrator] Alert send failed: {e}")
+
+        logger.info(
+            f"[Orchestrator] Scan complete | "
+            f"candidates={len(candidates)} placed={result.placed} "
+            f"skipped={len(result.skipped)}"
+        )
+        return result
+
+    # ── Helpers ───────────────────────────────────────────────────────────────
+
+    def _prefetch_etf_data(self, tickers: list[str]) -> None:
+        """
+        Batch-fetch OHLCV for all sector ETFs needed by the current watchlist.
+        Stores results in self._etf_cache keyed by ETF symbol.
+        Called once at the start of run_watchlist.
+        """
+        needed_etfs: set[str] = set()
+        for t in tickers:
+            sector = TICKER_SECTOR_MAP.get(t)
+            if sector:
+                etf = SECTOR_ETF_MAP.get(sector)
+                if etf:
+                    needed_etfs.add(etf)
+
+        if not needed_etfs:
+            return
+
+        try:
+            etf_data = self._market_data.get_ohlcv_multi(list(needed_etfs), days=30)
+            self._etf_cache = etf_data
+            logger.debug(f"[Orchestrator] ETF cache loaded: {list(etf_data.keys())}")
+        except Exception as e:
+            logger.warning(f"[Orchestrator] ETF prefetch failed (non-fatal): {e}")
+
+    def _prefetch_earnings(self, tickers: list[str]) -> None:
+        """
+        Fetch days-to-earnings for each ticker via yfinance (once daily, cached).
+        Stores results in self._earnings_cache keyed by ticker.
+        """
+        from datetime import date
+        today = date.today().isoformat()
+        if self._earnings_cache_date == today and self._earnings_cache:
+            return  # already fetched today
+
+        try:
+            import yfinance as yf
+        except ImportError:
+            return
+
+        cache: dict[str, Optional[int]] = {}
+        for ticker in tickers:
+            try:
+                cal = yf.Ticker(ticker).calendar
+                if cal is None:
+                    cache[ticker] = None
+                    continue
+                # calendar may be a dict or DataFrame depending on yfinance version
+                if isinstance(cal, dict):
+                    earn_dates = cal.get("Earnings Date", [])
+                    earn_date = earn_dates[0] if earn_dates else None
+                else:
+                    # DataFrame format
+                    earn_date = cal.iloc[0].get("Earnings Date") if not cal.empty else None
+                if earn_date is None:
+                    cache[ticker] = None
+                    continue
+                from datetime import datetime as _dt
+                if hasattr(earn_date, "date"):
+                    earn_date = earn_date.date()
+                elif isinstance(earn_date, str):
+                    earn_date = _dt.strptime(earn_date[:10], "%Y-%m-%d").date()
+                days = (earn_date - date.today()).days
+                cache[ticker] = days if days >= 0 else None
+            except Exception:
+                cache[ticker] = None
+
+        self._earnings_cache = cache
+        self._earnings_cache_date = today
+        logger.debug(
+            f"[Orchestrator] Earnings cache: "
+            f"{sum(1 for v in cache.values() if v is not None)} with upcoming dates"
+        )
+
+    def _get_sector_etf_ohlcv(self, ticker: str) -> Optional[object]:
+        """Return the pre-fetched ETF OHLCV DataFrame for ticker's sector, or None."""
+        sector = TICKER_SECTOR_MAP.get(ticker)
+        if not sector:
+            return None
+        etf = SECTOR_ETF_MAP.get(sector)
+        if not etf:
+            return None
+        return self._etf_cache.get(etf)
+
+    def _get_cached_signal(self, ticker: str) -> Optional[QuantSignal]:
+        """Retrieve QuantSignal from the cache entry if available."""
+        # Prefer full signal (has all fields including sector)
+        if ticker in self._full_signal_cache:
+            return self._full_signal_cache[ticker]
+        entry = self._cache.get(ticker)
+        if not entry:
+            return None
+        _, decision = entry
+        # Reconstruct a minimal QuantSignal from signals dict for ranking
+        sigs = decision.signals or {}
+        qs = QuantSignal(
+            ticker=ticker,
+            direction=decision.action,
+            skip_reason="",
+            volatility_gate=True,
+            trend_gate=True,
+            momentum_gate=True,
+            iv_rv_ratio=sigs.get("iv_rv_ratio"),
+            adx=sigs.get("adx"),
+            di_plus=sigs.get("di_plus"),
+            di_minus=sigs.get("di_minus"),
+            roc_5d=sigs.get("roc_5d"),
+            roc_10d=sigs.get("roc_10d"),
+            volume_ratio=sigs.get("volume_ratio"),
+            price_vs_ema200_pct=sigs.get("price_vs_ema200_pct"),
+            rv=sigs.get("rv"),
+            iv=sigs.get("iv"),
+            spy_trend=sigs.get("spy_trend", "unknown"),
+            regime=sigs.get("regime", "normal"),
+            sector=TICKER_SECTOR_MAP.get(ticker),
+        )
+        return qs
+
+    async def _run_tabpfn_predictions(
+        self,
+        candidates: list,
+        result: "ScanResult",
+        scan_time: str,
+    ) -> None:
+        """
+        Run TabPFNPredictorAgent concurrently for all gate-pass candidates.
+        Results are stored in result.tabpfn_predictions[ticker].
+        Any failure → skipped dict, scan continues unchanged.
+        """
+        try:
+            from agents.tabpfn_predictor import TabPFNPredictorAgent, TABPFN_TIMEOUT
+        except ImportError:
+            return
+
+        agent = TabPFNPredictorAgent()
+
+        # Parse scan hour from scan_time string (e.g. "09:45") or default to 10
+        scan_hour = 10
+        if scan_time and ":" in scan_time:
+            try:
+                scan_hour = int(scan_time.split(":")[0])
+            except ValueError as exc:
+                logger.debug("[Orchestrator] Could not parse scan_hour from %r — %s", scan_time, exc)
+
+        async def _predict_one(ticker: str) -> tuple[str, dict]:
+            ohlcv = self._ohlcv_cache.get(ticker)
+            try:
+                pred = await asyncio.wait_for(
+                    agent.predict(ticker, ohlcv, scan_hour=scan_hour),
+                    timeout=TABPFN_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                pred = {
+                    "tabpfn_skipped": True,
+                    "tabpfn_skip_reason": "timeout",
+                    "tabpfn_1d_dir_prob": None,
+                    "tabpfn_1d_return_est": None,
+                    "tabpfn_5d_dir_prob": None,
+                    "tabpfn_5d_return_est": None,
+                    "tabpfn_n_train": 0,
+                }
+            except Exception as e:
+                pred = {
+                    "tabpfn_skipped": True,
+                    "tabpfn_skip_reason": str(e),
+                    "tabpfn_1d_dir_prob": None,
+                    "tabpfn_1d_return_est": None,
+                    "tabpfn_5d_dir_prob": None,
+                    "tabpfn_5d_return_est": None,
+                    "tabpfn_n_train": 0,
+                }
+            return ticker, pred
+
+        tickers = [dec.ticker for dec, _ in candidates]
+        tasks = [_predict_one(t) for t in tickers]
+        preds = await asyncio.gather(*tasks, return_exceptions=True)
+
+        for item in preds:
+            if isinstance(item, Exception):
+                continue
+            ticker, pred = item
+            result.tabpfn_predictions[ticker] = pred
+            if not pred.get("tabpfn_skipped"):
+                logger.debug(
+                    f"[TabPFN] {ticker}: "
+                    f"1d={pred.get('tabpfn_1d_dir_prob', 'n/a'):.3f} "
+                    f"5d={pred.get('tabpfn_5d_dir_prob', 'n/a')}"
+                )
+
+    def _apply_sector_cap(
+        self, candidates: list[tuple[TradeDecision, QuantSignal]]
+    ) -> list[tuple[TradeDecision, QuantSignal]]:
+        """Keep at most MAX_SECTOR_POSITIONS per sector."""
+        sector_counts: dict[str, int] = {}
+        kept = []
+        max_per_sector = getattr(config, "MAX_SECTOR_POSITIONS", 2)
+        for dec, sig in candidates:
+            sector = (sig.sector if sig else None) or "Unknown"
+            cnt = sector_counts.get(sector, 0)
+            if cnt < max_per_sector:
+                sector_counts[sector] = cnt + 1
+                kept.append((dec, sig))
+            else:
+                logger.debug(
+                    f"[Orchestrator] {dec.ticker}: dropped — sector '{sector}' "
+                    f"cap ({max_per_sector}) reached"
+                )
+        return kept
+
+    @staticmethod
+    def _load_risk_params() -> dict:
+        """Load current risk_params.json. Returns {} on failure."""
+        import json, os
+        path = os.path.join(os.path.dirname(__file__), "performance", "risk_params.json")
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except Exception as exc:
+            logger.debug("[Orchestrator] Could not load risk_params.json — %s", exc)
+            return {}
+
+
+def _empty_chain():
+    """Return an empty DataFrame compatible with QuantSignalAgent.run()."""
+    import pandas as pd
+    return pd.DataFrame()
+
+
+# ── B4: Signal log (direction accuracy tracking) ──────────────────────────────
+
+_SIGNAL_LOG_PATH = os.path.join(os.path.dirname(__file__), "performance", "signal_log.json")
+_MAX_SIGNAL_LOG_ENTRIES = 5000
+
+
+def _build_signal_log_entry(signal, scan_time: str, regime: str) -> dict:
+    """Build a signal log entry for direction accuracy tracking (B4)."""
+    from datetime import datetime
+    return {
+        "ticker":       signal.ticker,
+        "direction":    signal.direction,
+        "logged_at":    datetime.now(ET).isoformat(),
+        "scan_time":    scan_time,
+        "regime":       regime,
+        # Gate A/B/C metrics
+        "signal_score": signal.signal_score,
+        "iv_rv_ratio":  signal.iv_rv_ratio,
+        "adx":          signal.adx,
+        "roc_5d":       signal.roc_5d,
+        "volume_ratio": getattr(signal, "volume_ratio", None),
+        # Gate D factor booleans (logged for post-hoc correlation analysis)
+        "adx_rising":           signal.adx_rising,
+        "ema_stack_aligned":    signal.ema_stack_aligned,
+        "macd_accelerating":    signal.macd_accelerating,
+        "rsi_divergence":       signal.rsi_divergence,
+        "breakout_52w":         signal.breakout_52w,
+        "bb_squeeze_fired":     signal.bb_squeeze_fired,
+        "unusual_options_flow": signal.unusual_options_flow,
+        "pc_oi_squeeze":        signal.pc_oi_squeeze,
+        "sector_etf_aligned":   signal.sector_etf_aligned,
+        "rs_divergence":        signal.rs_divergence,
+        "hv_low_rank":          signal.hv_low_rank,
+        # Outcome (filled in retroactively by tracker after 5 days)
+        "outcome_checked":      False,
+        "underlying_move_5d":   None,
+        "direction_correct":    None,
+    }
+
+
+def _append_signal_log(entries: list[dict]) -> None:
+    """Append gate-pass events to signal_log.json (capped at MAX entries)."""
+    try:
+        try:
+            with open(_SIGNAL_LOG_PATH) as f:
+                existing = _json.load(f)
+        except Exception:
+            existing = []
+        existing.extend(entries)
+        existing = existing[-_MAX_SIGNAL_LOG_ENTRIES:]
+        tmp = _SIGNAL_LOG_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            _json.dump(existing, f, indent=2, default=str)
+        import os as _os
+        _os.replace(tmp, _SIGNAL_LOG_PATH)
+    except Exception:
+        pass  # signal log is non-critical — never crash the scan

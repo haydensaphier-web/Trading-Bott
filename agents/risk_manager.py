@@ -17,17 +17,124 @@ Key behaviors:
 """
 
 import json
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import date, datetime
 from typing import Literal, Optional
-from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
+
+from config import ET
 from utils.logger import get_logger
+from utils.options import parse_occ_ticker
 
 logger = get_logger(__name__)
 
-ET = ZoneInfo("America/New_York")
+# ── Correlated group definitions ───────────────────────────────────────────────
+CORRELATED_GROUPS: dict[str, list[str]] = {
+    "energy_industrial": [
+        "XLE", "XLI", "XLB", "XOM", "CVX", "COP", "SLB", "HAL",
+        "FANG", "MPC", "OXY", "ETN", "GE", "CAT", "DE",
+    ],
+    "financials": [
+        "XLF", "BAC", "C", "JPM", "GS", "MS", "SCHW", "WFC", "AXP",
+    ],
+    "tech_semis": [
+        "XLK", "NVDA", "AVGO", "INTC", "SMCI", "AMAT", "LRCX",
+        "AMD", "QCOM", "AAPL", "MSFT", "GOOGL", "META",
+    ],
+}
+
+MAX_CORRELATED_GROUP_POSITIONS = 3
+
+
+def check_correlated_group_cap(
+    ticker: str,
+    direction: str,
+    open_trades: list[dict],
+) -> tuple[bool, str]:
+    """
+    Check if adding a new position in `ticker` would exceed the per-group cap.
+
+    Returns:
+        (allowed, reason) — allowed=True means entry is permitted
+    """
+    candidate_group = None
+    for group_name, members in CORRELATED_GROUPS.items():
+        if ticker in members:
+            candidate_group = group_name
+            break
+
+    if candidate_group is None:
+        return True, ""
+
+    group_members = set(CORRELATED_GROUPS[candidate_group])
+    same_direction_count = sum(
+        1
+        for t in open_trades
+        if t.get("ticker") in group_members and t.get("action") == direction
+    )
+
+    if same_direction_count >= MAX_CORRELATED_GROUP_POSITIONS:
+        reason = (
+            f"Correlated group cap: {same_direction_count}/{MAX_CORRELATED_GROUP_POSITIONS} "
+            f"{direction} positions in '{candidate_group}' group already open"
+        )
+        return False, reason
+
+    return True, ""
+
+
+# ── Portfolio heat score ───────────────────────────────────────────────────────
+HEAT_WARM_THRESHOLD = 400   # net beta-weighted delta above this = warm
+HEAT_HOT_THRESHOLD  = 800   # net beta-weighted delta above this = hot (gate fires)
+
+
+def portfolio_heat(
+    open_trades: list,
+    assumed_delta: float = 0.35,
+    beta_map: dict | None = None,
+) -> tuple:
+    """
+    Compute net beta-weighted delta exposure across all open positions.
+
+    Each contract represents 100 shares. Calls have positive delta, puts negative.
+    Beta adjusts for each ticker's sensitivity relative to SPY (defaults to 1.0).
+
+    Args:
+        open_trades: list of open trade dicts from PerformanceTracker.get_open_trades()
+        assumed_delta: delta to use when not available from trade record (default 0.35)
+        beta_map: ticker → beta vs SPY (1.0 assumed if not provided)
+
+    Returns:
+        (net_beta_weighted_delta, heat_level)
+        heat_level: "cool" | "warm" | "hot"
+    """
+    if not open_trades:
+        return 0.0, "cool"
+
+    if beta_map is None:
+        beta_map = {}
+
+    net = 0.0
+    for t in open_trades:
+        action = t.get("action", "")
+        contracts = int(t.get("contracts", 0) or 0)
+        ticker = t.get("ticker", "")
+        beta = float(beta_map.get(ticker, 1.0))
+        direction_sign = 1 if action == "buy_call" else -1
+        net += direction_sign * assumed_delta * contracts * 100 * beta
+
+    net = round(net, 2)
+    abs_net = abs(net)
+    if abs_net >= HEAT_HOT_THRESHOLD:
+        level = "hot"
+    elif abs_net >= HEAT_WARM_THRESHOLD:
+        level = "warm"
+    else:
+        level = "cool"
+
+    return net, level
+
 
 # ── Adaptive risk params (written by PerformanceTracker.run_eod_learning) ─────
 import os as _os
@@ -87,6 +194,12 @@ TRAIL_PROTECT_RATIO       = 0.50    # keep at least 50% of peak gains
 # Minimum snapshots before momentum calculations are meaningful
 MIN_SNAPSHOTS_FOR_MOMENTUM = 2
 
+# Minimum checks before momentum-based exits fire (≈ 90 min at 15-min cadence).
+# Options are noisy in the first hour: theta decay and IV changes can move the option
+# ±10–15% without the underlying reversing. Give positions time to develop before
+# applying reversal stops, breakeven protection, or trailing logic.
+MIN_HOLD_CHECKS = 6
+
 
 class RiskSignal(BaseModel):
     symbol: str
@@ -104,7 +217,7 @@ class RiskSignal(BaseModel):
 
 class RiskManagementAgent:
     # Per-position state — persists within the running process (across 15-min checks)
-    _price_history: dict[str, list[dict]] = defaultdict(list)
+    _price_history: dict[str, deque] = defaultdict(lambda: deque(maxlen=48))
     _peak_pnl: dict[str, float] = {}
 
     def evaluate_position(self, position) -> RiskSignal:
@@ -157,8 +270,10 @@ class RiskManagementAgent:
             )
 
         # 2. Sharp reversal — was profitable, now reversing fast
+        # Require MIN_HOLD_CHECKS before firing: early price action is noisy
+        # (theta + IV changes can cause -50% of peak swings that later recover).
         elif (momentum_label == "reversing" and peak > BREAKEVEN_THRESHOLD
-              and pnl_pct < peak * 0.5 and checks >= MIN_SNAPSHOTS_FOR_MOMENTUM):
+              and pnl_pct < peak * 0.5 and checks >= MIN_HOLD_CHECKS):
             action = "stop"
             reasoning = (
                 f"Momentum reversal — was {peak:+.1%}, now {pnl_pct:+.1%} "
@@ -192,11 +307,14 @@ class RiskManagementAgent:
                     f"Momentum: {momentum_label}. Banking gains."
                 )
 
-        # 5. Breakeven protection — was profitable, fading back to zero
+        # 5. Breakeven protection — was profitable, fading back near zero
+        # * Require MIN_HOLD_CHECKS (≈ 90 min) — early retracements are theta/IV noise.
+        # * Fade threshold lowered to 0.25× peak (was 0.40×): only stop when the gain
+        #   is nearly gone, not when it's pulled back by 60%.
         elif (peak >= BREAKEVEN_THRESHOLD
-              and pnl_pct < BREAKEVEN_THRESHOLD * 0.4
+              and pnl_pct < BREAKEVEN_THRESHOLD * 0.25
               and momentum_label in ("fading", "reversing")
-              and checks >= BREAKEVEN_MIN_CHECKS):
+              and checks >= MIN_HOLD_CHECKS):
             action = "stop"
             reasoning = (
                 f"Breakeven stop — was {peak:+.1%}, faded to {pnl_pct:+.1%}. "
@@ -332,6 +450,12 @@ class RiskManagementAgent:
         target = base_target
         trail_stop = None
 
+        # ── Early hold window — suppress trailing until position settles ─────
+        # Options oscillate ±10–15% in the first 90 min from theta and IV noise.
+        # Only apply trailing/momentum logic once we have enough price history.
+        if checks < MIN_HOLD_CHECKS:
+            return stop, target, None
+
         # ── Extend target when momentum is strong ────────────────────────
         if momentum == "strong_up" and pnl_pct > 0:
             target = base_target * MOMENTUM_TARGET_EXTENSION
@@ -403,7 +527,7 @@ class RiskManagementAgent:
 
     def check_correlation(self, positions: list) -> bool:
         from collections import Counter
-        tickers = [self._parse_ticker(p.symbol) for p in positions]
+        tickers = [parse_occ_ticker(p.symbol) for p in positions]
         prefix_counts = Counter(t[:2] for t in tickers if len(t) >= 2)
         for prefix, count in prefix_counts.items():
             if count > 3:
@@ -413,18 +537,10 @@ class RiskManagementAgent:
                 return True
         return False
 
-    def _parse_ticker(self, occ_symbol: str) -> str:
-        i = 0
-        while i < len(occ_symbol) and occ_symbol[i].isalpha():
-            i += 1
-        return occ_symbol[:i]
-
     def _parse_dte(self, occ_symbol: str) -> Optional[int]:
         """Parse DTE from OCC symbol: TICKER + YYMMDD + C/P + strike."""
         try:
-            i = 0
-            while i < len(occ_symbol) and occ_symbol[i].isalpha():
-                i += 1
+            i = len(parse_occ_ticker(occ_symbol))
             date_str = occ_symbol[i:i + 6]
             expiry = datetime.strptime(date_str, "%y%m%d").date()
             return max((expiry - date.today()).days, 0)

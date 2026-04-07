@@ -13,14 +13,12 @@ import os
 import re
 import sys
 from datetime import date, datetime, timedelta
-from zoneinfo import ZoneInfo
 
 # Make bot modules importable
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from flask import Flask, redirect, render_template_string, request, session, url_for
-
-ET = ZoneInfo("America/New_York")
+from config import ET
 
 DASHBOARD_USER = os.getenv("DASHBOARD_USER", "Hayden")
 DASHBOARD_PASS = os.getenv("DASHBOARD_PASS", "Saphier")
@@ -107,6 +105,13 @@ def api_positions():
     return json.dumps(_get_positions_detail(), default=str), 200, {"Content-Type": "application/json"}
 
 
+@app.route("/api/strategy-stats")
+def api_strategy_stats():
+    if not _logged_in():
+        return {"error": "unauthorized"}, 401
+    return json.dumps(_load_strategy_stats(), default=str), 200, {"Content-Type": "application/json"}
+
+
 # ── Live account data ──────────────────────────────────────────────────────────
 
 def _get_live_stats() -> dict:
@@ -186,7 +191,26 @@ def _parse_occ_symbol(symbol: str) -> dict:
 
 # ── Open positions detail ───────────────────────────────────────────────────────
 
-TRADES_FILE = os.path.join(os.path.dirname(__file__), "..", "performance", "trades.json")
+TRADES_FILE  = os.path.join(os.path.dirname(__file__), "..", "performance", "trades.json")
+STATS_FILE   = os.path.join(os.path.dirname(__file__), "..", "performance", "strategy_stats.json")
+
+
+def _sig(p: float) -> str:
+    if p < 0.001: return "***"
+    if p < 0.01:  return "**"
+    if p < 0.05:  return "*"
+    if p < 0.10:  return "~"
+    return "ns"
+
+
+def _load_strategy_stats() -> dict:
+    try:
+        if os.path.exists(STATS_FILE):
+            with open(STATS_FILE) as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return {}
 
 
 def _load_trades() -> list:
@@ -324,6 +348,7 @@ button:active { transform: scale(0.985); }
 # ── Dashboard render ───────────────────────────────────────────────────────────
 
 def _render_page(alerts: list, now: datetime, live: dict, positions: list, closed_trades: list) -> str:
+    strategy_stats = _load_strategy_stats()
     alert_html = "".join(_render_alert(a) for a in alerts) if alerts else (
         f'<div class="empty">No alerts yet — bot will populate this page on the next scan.</div>'
     )
@@ -458,6 +483,7 @@ details[open] > summary::before {{ content:'\25BC  Hide Analysis'; color:{C['gre
   <button class="tab-btn active" onclick="switchTab('activity',this)">Activity</button>
   <button class="tab-btn" onclick="switchTab('positions',this)">Positions <span style="background:{C['green']}18;color:{C['green']};border-radius:100px;padding:2px 8px;font-size:11px;font-weight:700;">{len(positions)}</span></button>
   <button class="tab-btn" onclick="switchTab('closed',this)">Closed <span style="background:{C['blue']}18;color:{C['blue']};border-radius:100px;padding:2px 8px;font-size:11px;font-weight:700;">{len(closed_trades)}</span></button>
+  <button class="tab-btn" onclick="switchTab('analysis',this)">Analysis</button>
 </div>
 
 <div id="tab-activity" class="tab-pane active">
@@ -472,6 +498,10 @@ details[open] > summary::before {{ content:'\25BC  Hide Analysis'; color:{C['gre
 
 <div id="tab-closed" class="tab-pane">
 {_render_closed_tab(closed_trades)}
+</div>
+
+<div id="tab-analysis" class="tab-pane">
+{_render_analysis_tab(strategy_stats)}
 </div>
 
 <script>
@@ -620,6 +650,310 @@ def _render_positions_tab(positions: list) -> str:
 </div>'''
 
     return cards
+
+
+def _render_analysis_tab(stats: dict) -> str:
+    """Render the statistical analysis tab from strategy_stats.json."""
+    if not stats or stats.get("insufficient_data"):
+        n = stats.get("n_trades", 0) if stats else 0
+        return (
+            f'<div class="empty">Statistical analysis needs ≥8 closed trades. '
+            f'Currently {n} trades recorded. Analysis runs nightly at EOD.</div>'
+        )
+
+    grade        = stats.get("grade", "?")
+    n            = stats.get("n_trades", 0)
+    generated    = stats.get("generated_at", "")[:10]
+    signals      = stats.get("actionable_signals", [])
+    tests        = stats.get("tests", {})
+
+    grade_colors = {
+        "A+": C["green"], "A": C["green"], "B": C["blue"],
+        "C": C["yellow"], "D": C["red"], "F": C["red"],
+    }
+    grade_color = grade_colors.get(grade, C["muted"])
+
+    # ── Grade + key metrics row ──────────────────────────────────────────────
+    wr_test   = tests.get("win_rate", {})
+    mr_test   = tests.get("mean_return", {})
+    exp_test  = tests.get("expectancy", {})
+    sh_test   = tests.get("sharpe", {})
+    kelly_t   = tests.get("kelly", {})
+
+    wr_val    = wr_test.get("win_rate", 0)
+    wr_sig    = "✓" if wr_test.get("significant") else "~"
+    mean_pnl  = mr_test.get("mean_pnl", 0)
+    sharpe    = sh_test.get("sharpe_ratio", 0)
+    sortino   = sh_test.get("sortino_ratio")
+    exp_val   = exp_test.get("expectancy_per_trade", 0)
+    pf        = exp_test.get("profit_factor", 0)
+    kelly_hk  = kelly_t.get("half_kelly_fraction", 0) if isinstance(kelly_t.get("half_kelly_fraction"), float) else 0
+    edge_mg   = exp_test.get("edge_margin", 0)
+    be_wr     = exp_test.get("breakeven_win_rate_needed", 0)
+
+    mean_color  = C["green"] if mean_pnl > 0 else C["red"]
+    exp_color   = C["green"] if exp_val > 0 else C["red"]
+    edge_color  = C["green"] if edge_mg > 0 else C["red"]
+    sharpe_color= C["green"] if sharpe > 0.5 else (C["yellow"] if sharpe > 0 else C["red"])
+    kelly_color = C["green"] if kelly_hk > 0 else C["red"]
+
+    metrics_html = f"""
+<div class="stat-grid" style="margin-bottom:20px;">
+  <div class="stat-item">
+    <div class="stat-label">Strategy Grade</div>
+    <div class="stat-value" style="color:{grade_color};font-size:28px;">{grade}</div>
+    <div class="stat-sub">{n} trades · {generated}</div>
+  </div>
+  <div class="stat-item">
+    <div class="stat-label">Win Rate {wr_sig}</div>
+    <div class="stat-value" style="color:{C['text']};">{wr_val:.0%}</div>
+    <div class="stat-sub">breakeven @ {be_wr:.0%}</div>
+  </div>
+  <div class="stat-item">
+    <div class="stat-label">Mean P&L / Trade</div>
+    <div class="stat-value" style="color:{mean_color};">{mean_pnl:+.1%}</div>
+    <div class="stat-sub">expectancy {exp_val:+.1%}</div>
+  </div>
+  <div class="stat-item">
+    <div class="stat-label">Edge Margin</div>
+    <div class="stat-value" style="color:{edge_color};">{edge_mg:+.1%}</div>
+    <div class="stat-sub">WR above breakeven</div>
+  </div>
+  <div class="stat-item">
+    <div class="stat-label">Sharpe (Ann.)</div>
+    <div class="stat-value" style="color:{sharpe_color};">{sharpe:.2f}</div>
+    <div class="stat-sub">{'Sortino ' + f'{sortino:.2f}' if sortino else 'Sortino n/a'}</div>
+  </div>
+  <div class="stat-item">
+    <div class="stat-label">Profit Factor</div>
+    <div class="stat-value" style="color:{C['text']};">{pf:.2f}x</div>
+    <div class="stat-sub">½-Kelly {kelly_hk:.1%}</div>
+  </div>
+</div>"""
+
+    # ── Actionable signals ────────────────────────────────────────────────────
+    def sig_color(s: str) -> str:
+        if "CRITICAL" in s: return C["red"]
+        if "WARNING"  in s: return C["yellow"]
+        if "EDGE"     in s or "edge" in s.lower(): return C["green"]
+        return C["text"]
+
+    if signals:
+        sig_rows = "".join(
+            f'<div style="padding:8px 12px;border-left:3px solid {sig_color(s)};'
+            f'background:{sig_color(s)}10;border-radius:0 6px 6px 0;margin-bottom:6px;'
+            f'font-size:12px;line-height:1.5;color:{C["text"]};">{s}</div>'
+            for s in signals
+        )
+        signals_html = f"""
+<div style="margin-bottom:20px;">
+  <div style="font-size:11px;font-weight:700;color:{C['muted']};text-transform:uppercase;
+              letter-spacing:.08em;margin-bottom:10px;">Actionable Signals</div>
+  {sig_rows}
+</div>"""
+    else:
+        signals_html = ""
+
+    # ── Agent performance table ───────────────────────────────────────────────
+    agent_tests = tests.get("agents", {})
+    agent_rows  = ""
+    for aname, adata in agent_tests.items():
+        if adata.get("skipped"):
+            agent_rows += (
+                f'<tr><td style="color:{C["muted"]}">{aname}</td>'
+                f'<td colspan="4" style="color:{C["muted"]};font-style:italic;">insufficient data</td></tr>'
+            )
+            continue
+        r     = adata.get("spearman_r", 0)
+        p     = adata.get("spearman_p", 1)
+        stars = adata.get("spearman_stars", "ns")
+        aw    = adata.get("avg_score_wins")
+        al    = adata.get("avg_score_losses")
+        chi   = adata.get("chi_square") or {}
+        al_wr = chi.get("aligned_win_rate")
+        anti_wr = chi.get("anti_win_rate")
+        r_color = C["green"] if r > 0.1 else (C["red"] if r < -0.1 else C["muted"])
+        agent_rows += (
+            f'<tr>'
+            f'<td style="font-weight:600;">{aname}</td>'
+            f'<td style="color:{r_color};">{r:+.3f} <span style="color:{C["muted"]};font-size:10px;">{stars}</span></td>'
+            f'<td style="color:{C["muted"]};">{p:.3f}</td>'
+            f'<td>{f"{al_wr:.0%}" if al_wr is not None else "—"} / {f"{anti_wr:.0%}" if anti_wr is not None else "—"}</td>'
+            f'<td style="color:{C["muted"]};font-size:11px;">'
+            f'{f"wins avg {aw:.2f}" if aw is not None else ""}'
+            f'</td>'
+            f'</tr>'
+        )
+
+    agents_html = f"""
+<div style="margin-bottom:20px;">
+  <div style="font-size:11px;font-weight:700;color:{C['muted']};text-transform:uppercase;
+              letter-spacing:.08em;margin-bottom:10px;">Agent Signal Quality</div>
+  <div style="overflow-x:auto;">
+  <table style="width:100%;border-collapse:collapse;font-size:12px;">
+    <thead>
+      <tr style="color:{C['muted']};border-bottom:1px solid {C['border']};">
+        <th style="text-align:left;padding:6px 8px;">Agent</th>
+        <th style="text-align:left;padding:6px 8px;">Spearman r</th>
+        <th style="text-align:left;padding:6px 8px;">p-value</th>
+        <th style="text-align:left;padding:6px 8px;">Aligned / Anti WR</th>
+        <th style="text-align:left;padding:6px 8px;">Notes</th>
+      </tr>
+    </thead>
+    <tbody style="color:{C['text']};">
+      {agent_rows}
+    </tbody>
+  </table>
+  </div>
+</div>"""
+
+    # ── Conviction buckets ────────────────────────────────────────────────────
+    conv  = tests.get("conviction_buckets", {})
+    bkts  = conv.get("buckets", {})
+    spear = conv.get("spearman_score_vs_pnl") or {}
+    bucket_rows = ""
+    for bname in ["very_bear", "bear", "neutral", "bull", "very_bull"]:
+        b = bkts.get(bname)
+        if not b:
+            continue
+        mp = b.get("mean_pnl", 0)
+        mp_color = C["green"] if mp > 0 else C["red"]
+        bucket_rows += (
+            f'<tr><td>{bname.replace("_", " ")}</td>'
+            f'<td>{b["n"]}</td>'
+            f'<td style="color:{mp_color};">{mp:+.1%}</td>'
+            f'<td>{b["win_rate"]:.0%}</td></tr>'
+        )
+
+    conv_spear_line = ""
+    if spear:
+        r = spear.get("r", 0)
+        p = spear.get("p", 1)
+        conv_spear_line = (
+            f'<div style="font-size:11px;color:{C["muted"]};margin-top:6px;">'
+            f'Score vs P&L Spearman r={r:.3f}, p={p:.3f} '
+            f'{"✓ significant" if spear.get("significant") else "(ns)"}</div>'
+        )
+
+    conviction_html = f"""
+<div style="margin-bottom:20px;">
+  <div style="font-size:11px;font-weight:700;color:{C['muted']};text-transform:uppercase;
+              letter-spacing:.08em;margin-bottom:10px;">Conviction Gate Analysis</div>
+  <table style="width:100%;border-collapse:collapse;font-size:12px;">
+    <thead>
+      <tr style="color:{C['muted']};border-bottom:1px solid {C['border']};">
+        <th style="text-align:left;padding:6px 8px;">Score Bucket</th>
+        <th style="text-align:left;padding:6px 8px;">N</th>
+        <th style="text-align:left;padding:6px 8px;">Mean P&L</th>
+        <th style="text-align:left;padding:6px 8px;">Win Rate</th>
+      </tr>
+    </thead>
+    <tbody style="color:{C['text']};">{bucket_rows}</tbody>
+  </table>
+  {conv_spear_line}
+</div>"""
+
+    # ── Call vs Put ───────────────────────────────────────────────────────────
+    cvp       = tests.get("call_vs_put", {})
+    c_stats   = cvp.get("calls", {})
+    p_stats   = cvp.get("puts",  {})
+    mw        = cvp.get("mann_whitney", {})
+    cvp_sig   = f'Mann-Whitney p={mw["p_value"]:.3f} {_sig(mw["p_value"])}' if mw else ""
+    cvp_html  = f"""
+<div style="margin-bottom:20px;">
+  <div style="font-size:11px;font-weight:700;color:{C['muted']};text-transform:uppercase;
+              letter-spacing:.08em;margin-bottom:10px;">Calls vs Puts</div>
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+    <div style="background:{C['card']};border:1px solid {C['border']};border-radius:10px;padding:14px;">
+      <div style="color:{C['muted']};font-size:11px;font-weight:600;margin-bottom:6px;">CALLS</div>
+      <div style="font-size:20px;font-weight:700;color:{C['green'] if (c_stats.get('mean_pnl') or 0) > 0 else C['red']};">
+        {f"{c_stats['mean_pnl']:+.1%}" if c_stats.get('mean_pnl') is not None else "—"}
+      </div>
+      <div style="color:{C['muted']};font-size:11px;">
+        n={c_stats.get('n', 0)} &middot; WR {f"{c_stats['win_rate']:.0%}" if c_stats.get('win_rate') is not None else "—"}
+      </div>
+    </div>
+    <div style="background:{C['card']};border:1px solid {C['border']};border-radius:10px;padding:14px;">
+      <div style="color:{C['muted']};font-size:11px;font-weight:600;margin-bottom:6px;">PUTS</div>
+      <div style="font-size:20px;font-weight:700;color:{C['green'] if (p_stats.get('mean_pnl') or 0) > 0 else C['red']};">
+        {f"{p_stats['mean_pnl']:+.1%}" if p_stats.get('mean_pnl') is not None else "—"}
+      </div>
+      <div style="color:{C['muted']};font-size:11px;">
+        n={p_stats.get('n', 0)} &middot; WR {f"{p_stats['win_rate']:.0%}" if p_stats.get('win_rate') is not None else "—"}
+      </div>
+    </div>
+  </div>
+  {f'<div style="font-size:11px;color:{C["muted"]};margin-top:8px;">{cvp_sig}</div>' if cvp_sig else ""}
+</div>"""
+
+    # ── Scan time table ───────────────────────────────────────────────────────
+    sc_test  = tests.get("scan_time", {})
+    windows  = sc_test.get("scan_windows", {})
+    sc_rows  = ""
+    for wname, wdata in sorted(windows.items()):
+        mp = wdata.get("mean_pnl", 0)
+        sc_rows += (
+            f'<tr><td>{wname}</td><td>{wdata["n"]}</td>'
+            f'<td style="color:{C["green"] if mp > 0 else C["red"]};">{mp:+.1%}</td>'
+            f'<td>{wdata["win_rate"]:.0%}</td></tr>'
+        )
+    sc_kw  = sc_test.get("kruskal_wallis", {})
+    sc_sig = f'Kruskal-Wallis p={sc_kw["p_value"]:.3f} {_sig(sc_kw["p_value"])}' if sc_kw else ""
+    scan_html = f"""
+<div style="margin-bottom:20px;">
+  <div style="font-size:11px;font-weight:700;color:{C['muted']};text-transform:uppercase;
+              letter-spacing:.08em;margin-bottom:10px;">Performance by Scan Window</div>
+  <table style="width:100%;border-collapse:collapse;font-size:12px;">
+    <thead>
+      <tr style="color:{C['muted']};border-bottom:1px solid {C['border']};">
+        <th style="text-align:left;padding:6px 8px;">Scan Time (ET)</th>
+        <th style="text-align:left;padding:6px 8px;">N</th>
+        <th style="text-align:left;padding:6px 8px;">Mean P&L</th>
+        <th style="text-align:left;padding:6px 8px;">Win Rate</th>
+      </tr>
+    </thead>
+    <tbody style="color:{C['text']};">{sc_rows or f'<tr><td colspan="4" style="color:{C["muted"]};padding:8px;">Insufficient data</td></tr>'}</tbody>
+  </table>
+  {f'<div style="font-size:11px;color:{C["muted"]};margin-top:6px;">{sc_sig}</div>' if sc_sig else ""}
+</div>"""
+
+    # ── EMA200 validation ────────────────────────────────────────────────────
+    ema = tests.get("ema200_filter", {})
+    ema_al_pnl = ema.get("aligned_mean_pnl", 0)
+    ema_vl_pnl = ema.get("violated_mean_pnl", 0)
+    violated_n = ema.get("violated_n", 0)
+    ema_violated_str = (
+        f' &nbsp;&middot;&nbsp; Violated: <strong style="color:{C["red"]};">'
+        f'{ema_vl_pnl:+.1%} avg</strong> (n={violated_n})'
+        if violated_n else
+        ' &nbsp;&middot;&nbsp; No violations (filter working ✓)'
+    )
+    ema_html = f"""
+<div style="margin-bottom:20px;">
+  <div style="font-size:11px;font-weight:700;color:{C['muted']};text-transform:uppercase;
+              letter-spacing:.08em;margin-bottom:8px;">EMA200 Filter Validation</div>
+  <div style="font-size:12px;color:{C['text']};">
+    Aligned trades: <strong style="color:{C['green'] if ema_al_pnl > 0 else C['red']};">
+      {ema_al_pnl:+.1%} avg</strong> (n={ema.get('aligned_n', 0)},
+      WR {ema.get('aligned_win_rate', 0):.0%})
+    {ema_violated_str}
+  </div>
+</div>"""
+
+    return f"""
+<div style="padding:4px 0 20px;">
+  {metrics_html}
+  {signals_html}
+  {agents_html}
+  {conviction_html}
+  {cvp_html}
+  {scan_html}
+  {ema_html}
+  <div style="font-size:11px;color:{C['muted']};text-align:center;margin-top:16px;">
+    Analysis updates nightly at EOD learning (3:45 PM ET) &nbsp;·&nbsp;
+    <a href="/api/strategy-stats" style="color:{C['muted']};">Raw JSON</a>
+  </div>
+</div>"""
 
 
 def _render_closed_tab(closed_trades: list) -> str:
@@ -897,7 +1231,7 @@ def _render_live_stats(live: dict) -> str:
   <div class="stat-tile">
     <div class="stat-label">Open Positions</div>
     <div class="stat-big" style="color:{C['white']};">{opos}</div>
-    <div class="stat-sub">max 5 allowed</div>
+    <div class="stat-sub">buying power limited</div>
   </div>
 </div>"""
 
@@ -906,10 +1240,115 @@ def _render_live_stats(live: dict) -> str:
 
 def _render_alert(a: dict) -> str:
     t = a.get("type", "")
-    if t == "scan_recap":  return _render_scan(a)
-    if t == "sl_tp_alert": return _render_sltp(a)
-    if t == "eod_recap":   return _render_eod(a)
+    if t == "premarket_brief": return _render_premarket(a)
+    if t == "scan_recap":      return _render_scan(a)
+    if t == "sl_tp_alert":     return _render_sltp(a)
+    if t == "eod_recap":       return _render_eod(a)
     return ""
+
+
+def _render_premarket(a: dict) -> str:
+    ts      = _fmt_ts(a.get("timestamp"))
+    regime  = a.get("regime", {})
+    sector  = a.get("sector", {})
+    ctx     = a.get("context", {})
+    dry     = a.get("dry_run", False)
+
+    reg_name  = regime.get("regime", "normal").upper()
+    reg_color = C["green"] if reg_name == "NORMAL" else C["orange"] if reg_name == "ELEVATED" else C["red"]
+    tone      = ctx.get("market_tone", "neutral")
+    tone_color = C["green"] if tone == "bull" else C["red"] if tone == "bear" else C["yellow"]
+    spy_chg   = ctx.get("spy_pm_change", 0.0)
+    spy_agg   = ctx.get("spy_bar_agg", 0.5)
+    spy_chg_color = C["green"] if spy_chg >= 0 else C["red"]
+
+    # ── Regime + sector strip ────────────────────────────────────────────────
+    sector_bias_color = C["green"] if "bull" in sector.get("bias","").lower() else C["red"] if "bear" in sector.get("bias","").lower() else C["yellow"]
+    strip = f"""<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:8px;margin-bottom:14px;">
+  <div class="stat-box"><div class="stat-val" style="font-size:16px;color:{reg_color};">{reg_name}</div><div class="stat-lbl">REGIME</div></div>
+  <div class="stat-box"><div class="stat-val" style="font-size:16px;color:{tone_color};">{tone.upper()}</div><div class="stat-lbl">MARKET TONE</div></div>
+  <div class="stat-box"><div class="stat-val" style="font-size:16px;color:{spy_chg_color};">{spy_chg:+.2%}</div><div class="stat-lbl">SPY OVERNIGHT</div></div>
+  <div class="stat-box"><div class="stat-val" style="font-size:16px;color:{C['accent']};">{spy_agg:.2f}</div><div class="stat-lbl">SPY BAR AGG</div></div>
+  <div class="stat-box"><div class="stat-val" style="font-size:14px;color:{sector_bias_color};">{sector.get('sector','—')}</div><div class="stat-lbl">SECTOR · {sector.get('n_tickers',0)} TICKERS</div></div>
+</div>"""
+
+    # ── Sector heatmap ───────────────────────────────────────────────────────
+    sector_changes = ctx.get("sector_changes", {})
+    ORDER = ["XLK", "XLF", "XLE", "XLC", "XLV", "XLI", "XLY", "XLB", "XLRE", "XLU"]
+    heat_cells = ""
+    for etf in ORDER:
+        chg = sector_changes.get(etf)
+        if chg is None:
+            continue
+        fc = C["green"] if chg > 0.003 else C["red"] if chg < -0.003 else C["yellow"]
+        heat_cells += f"""<div style="text-align:center;padding:8px 6px;background:{C['bg']};border-radius:8px;">
+  <div style="font-size:11px;font-weight:800;color:{C['white']};font-family:monospace;">{etf}</div>
+  <div style="font-size:13px;font-weight:700;color:{fc};margin-top:2px;">{chg:+.2%}</div>
+</div>"""
+
+    sector_html = ""
+    if heat_cells:
+        sector_html = f"""<div style="margin-bottom:12px;">
+  <div style="font-size:10px;font-weight:700;letter-spacing:0.8px;color:{C['muted']};margin-bottom:8px;">SECTOR ROTATION (YESTERDAY CLOSE)</div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(72px,1fr));gap:6px;">{heat_cells}</div>
+</div>"""
+
+    # ── Ticker gaps table (top movers) ───────────────────────────────────────
+    gaps       = ctx.get("ticker_gaps", {})
+    bar_aggs   = ctx.get("ticker_bar_agg", {})
+    vol_ratios = ctx.get("ticker_pm_vol", {})
+    # Sort by abs gap, show top 8
+    sorted_gaps = sorted(gaps.items(), key=lambda x: abs(x[1]), reverse=True)[:8]
+    rows = ""
+    for tk, gap in sorted_gaps:
+        gc   = C["green"] if gap > 0 else C["red"]
+        agg  = bar_aggs.get(tk, 0.5)
+        volr = vol_ratios.get(tk)
+        vol_str = f"{volr:.1f}x" if volr else "—"
+        agg_color = C["green"] if agg > 0.6 else C["red"] if agg < 0.4 else C["yellow"]
+        rows += f"""<tr style="border-bottom:1px solid {C['border']}60;">
+  <td style="padding:6px 10px;font-family:monospace;font-size:12px;font-weight:700;color:{C['white']};">{tk}</td>
+  <td style="padding:6px 10px;font-size:12px;font-weight:700;color:{gc};">{gap:+.2%}</td>
+  <td style="padding:6px 10px;font-size:12px;color:{agg_color};">{agg:.2f}</td>
+  <td style="padding:6px 10px;font-size:11px;color:{C['muted']};">{vol_str}</td>
+</tr>"""
+    ticker_html = ""
+    if rows:
+        ticker_html = f"""<div>
+  <div style="font-size:10px;font-weight:700;letter-spacing:0.8px;color:{C['muted']};margin-bottom:8px;">TOP OVERNIGHT MOVERS</div>
+  <table width="100%" cellpadding="0" cellspacing="0" style="background:{C['bg']};border-radius:8px;overflow:hidden;">
+    <tr style="border-bottom:1px solid {C['border']};">
+      <th style="padding:5px 10px;font-size:9px;font-weight:700;letter-spacing:0.5px;color:{C['muted']};text-align:left;">TICKER</th>
+      <th style="padding:5px 10px;font-size:9px;color:{C['muted']};text-align:left;">GAP</th>
+      <th style="padding:5px 10px;font-size:9px;color:{C['muted']};text-align:left;">BAR AGG</th>
+      <th style="padding:5px 10px;font-size:9px;color:{C['muted']};text-align:left;">VOL RATIO</th>
+    </tr>
+    {rows}
+  </table>
+</div>"""
+
+    # ── Regime reason ────────────────────────────────────────────────────────
+    reason_html = ""
+    if regime.get("reason"):
+        reason_html = f"""<div style="margin-top:12px;padding:10px 14px;background:{C['bg']};border-radius:8px;
+  font-size:11px;color:{C['muted']};line-height:1.6;">{regime['reason']}</div>"""
+
+    return f"""<div class="card">
+<div class="card-hdr">
+  <div>
+    <div class="card-type">🌅 PRE-MARKET BRIEF</div>
+    <div class="card-title">Overnight Context &nbsp;<span style="color:{tone_color};font-size:13px;">{tone.upper()}</span></div>
+  </div>
+  <div style="text-align:right;">
+    <span class="badge" style="color:{reg_color};border-color:{reg_color};background:{reg_color}22;">{reg_name}</span>
+    <div class="ts" style="margin-top:6px;">{ts}</div>
+  </div>
+</div>
+{strip}
+{sector_html}
+{ticker_html}
+{reason_html}
+</div>"""
 
 
 def _render_scan(a: dict) -> str:
@@ -960,6 +1399,13 @@ def _render_scan(a: dict) -> str:
         else:                 act_cls, act_txt = "act-skip", action.upper().replace("_"," ")
 
         sc, st = C["green"], "✓ EXECUTED"
+        limit_price = e.get("limit_price")
+        limit_badge = (
+            f'<span style="font-size:10px;font-weight:700;font-family:monospace;'
+            f'color:{C["yellow"]};background:{C["yellow"]}18;border:1px solid {C["yellow"]}55;'
+            f'border-radius:4px;padding:2px 7px;margin-left:8px;letter-spacing:.04em;">'
+            f'LIMIT @ ${limit_price:.2f}</span>'
+        ) if limit_price else ""
 
         pct  = int(score * 100)
         fill = C["green"] if score >= 0.65 else C["yellow"] if score >= 0.45 else C["red"]
@@ -990,7 +1436,7 @@ def _render_scan(a: dict) -> str:
       <span class="ticker">{e.get('ticker','')}</span>
       <span class="act {act_cls}" style="margin-left:8px;">{act_txt}</span>
     </div>
-    <span style="color:{sc};font-size:12px;font-weight:700;white-space:nowrap;margin-left:12px;">{st}</span>
+    <span style="color:{sc};font-size:12px;font-weight:700;white-space:nowrap;margin-left:12px;">{st}</span>{limit_badge}
   </div>
   <div class="score-bar"><div class="score-fill" style="width:{pct}%;background:{fill};"></div></div>
   <div style="display:flex;justify-content:space-between;color:{C['muted']};font-size:11px;margin-top:3px;">
@@ -1250,6 +1696,65 @@ def _render_analysis_dropdown(
   {greeks_html}
 </div>"""
 
+    # ── TabPFN shadow prediction section ─────────────────────────────────────
+    tabpfn_section = ""
+    tabpfn_skipped = signals.get("tabpfn_skipped")
+    tabpfn_1d_prob  = signals.get("tabpfn_1d_dir_prob")
+    tabpfn_1d_ret   = signals.get("tabpfn_1d_return_est")
+    tabpfn_5d_prob  = signals.get("tabpfn_5d_dir_prob")
+    tabpfn_5d_ret   = signals.get("tabpfn_5d_return_est")
+    tabpfn_n_train  = signals.get("tabpfn_n_train", 0)
+    tabpfn_reason   = signals.get("tabpfn_skip_reason", "")
+
+    if tabpfn_skipped is not None:  # only show if TabPFN ran (even if skipped)
+        if tabpfn_skipped:
+            tabpfn_section = f"""<div class="agent-section">
+  <div class="agent-section-hdr" style="color:{C['muted']};">
+    <span class="agent-section-name">TABPFN SHADOW</span>
+    <span class="agent-section-badge" style="color:{C['muted']};border-color:{C['muted']};background:{C['muted']}22;">SKIPPED</span>
+  </div>
+  <div style="font-size:11px;color:{C['muted']};margin-top:6px;">{tabpfn_reason or 'prediction unavailable'}</div>
+</div>"""
+        elif tabpfn_1d_prob is not None:
+            def _prob_bar(prob, label):
+                pct = int(prob * 100)
+                color = C["green"] if prob >= 0.6 else C["red"] if prob <= 0.4 else C["yellow"]
+                return f"""<div style="margin-top:8px;">
+  <div style="display:flex;justify-content:space-between;font-size:10px;color:{C['muted']};margin-bottom:3px;">
+    <span>{label} direction prob</span>
+    <span style="color:{color};font-weight:700;">{prob:.1%}</span>
+  </div>
+  <div class="score-bar"><div class="score-fill" style="width:{pct}%;background:{color};"></div></div>
+  <div style="display:flex;justify-content:space-between;color:{C['muted']};font-size:9px;margin-top:2px;">
+    <span>bearish</span><span>neutral</span><span>bullish</span>
+  </div>
+</div>"""
+
+            bar_1d = _prob_bar(tabpfn_1d_prob, "1d")
+            bar_5d = _prob_bar(tabpfn_5d_prob, "5d") if tabpfn_5d_prob is not None else ""
+
+            ret_1d_color = C["green"] if (tabpfn_1d_ret or 0) >= 0 else C["red"]
+            ret_5d_color = C["green"] if (tabpfn_5d_ret or 0) >= 0 else C["red"]
+
+            ret_row = f"""<div style="display:flex;gap:16px;margin-top:8px;font-size:11px;">
+  <div>Est 1d return: <span style="color:{ret_1d_color};font-weight:700;">{tabpfn_1d_ret:+.2f}%</span></div>
+  {'<div>Est 5d return: <span style="color:' + ret_5d_color + ';font-weight:700;">' + f"{tabpfn_5d_ret:+.2f}%" + '</span></div>' if tabpfn_5d_ret is not None else ''}
+</div>"""
+
+            shadow_label = C["purple"]
+            tabpfn_section = f"""<div class="agent-section">
+  <div class="agent-section-hdr" style="color:{shadow_label};">
+    <span class="agent-section-name">TABPFN SHADOW</span>
+    <span class="agent-section-badge" style="color:{shadow_label};border-color:{shadow_label};background:{shadow_label}22;">SHADOW ONLY</span>
+  </div>
+  <div style="font-size:10px;color:{C['muted']};margin-top:4px;">
+    Trained on {tabpfn_n_train} historical days · read-only · zero trade impact
+  </div>
+  {bar_1d}
+  {bar_5d}
+  {ret_row}
+</div>"""
+
     # ── Score summary + orchestrator reasoning ────────────────────────────────
     summary_html = ""
     if summary:
@@ -1267,6 +1772,7 @@ def _render_analysis_dropdown(
     {sent_section}
     {llm_section}
     {opts_section}
+    {tabpfn_section}
     {summary_html}
     {reasoning_html}
   </div>
@@ -1414,6 +1920,81 @@ def _fmt_ts(ts: str | None) -> str:
         return dt.strftime("%-I:%M %p &nbsp;·&nbsp; %b %-d")
     except Exception:
         return str(ts)[:16]
+
+
+# ── C5: Phase C analytical dashboard endpoints ─────────────────────────────────
+
+@app.route("/api/governance-log")
+def governance_log():
+    """Return last 50 governance decisions."""
+    if not _logged_in():
+        return {"error": "unauthorized"}, 401
+    path = os.path.join(os.path.dirname(__file__), "..", "performance", "governance_log.json")
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return json.dumps(list(reversed(data[-50:])), default=str), 200, {"Content-Type": "application/json"}
+    except Exception:
+        return json.dumps([]), 200, {"Content-Type": "application/json"}
+
+
+@app.route("/api/portfolio-heat")
+def portfolio_heat_api():
+    """Return current portfolio heat score."""
+    if not _logged_in():
+        return {"error": "unauthorized"}, 401
+    try:
+        from performance.tracker import PerformanceTracker
+        from agents.risk_manager import portfolio_heat
+        tracker = PerformanceTracker()
+        open_trades = tracker.get_open_trades()
+        net_delta, level = portfolio_heat(open_trades)
+        return json.dumps({"net_delta": net_delta, "level": level, "open_count": len(open_trades)}), 200, {"Content-Type": "application/json"}
+    except Exception as e:
+        return json.dumps({"error": str(e), "net_delta": 0.0, "level": "unknown"}), 200, {"Content-Type": "application/json"}
+
+
+@app.route("/api/signal-log-summary")
+def signal_log_summary():
+    """Return direction accuracy from signal log."""
+    if not _logged_in():
+        return {"error": "unauthorized"}, 401
+    path = os.path.join(os.path.dirname(__file__), "..", "performance", "signal_log.json")
+    try:
+        with open(path) as f:
+            entries = json.load(f)
+        checked = [e for e in entries if e.get("outcome_checked")]
+        if not checked:
+            return json.dumps({"checked": 0, "direction_accuracy": None}), 200, {"Content-Type": "application/json"}
+        correct = sum(1 for e in checked if e.get("direction_correct"))
+        return json.dumps({
+            "checked": len(checked),
+            "direction_accuracy": round(correct / len(checked), 4),
+            "recent_30": len(checked[-30:]),
+        }), 200, {"Content-Type": "application/json"}
+    except Exception:
+        return json.dumps({"checked": 0, "direction_accuracy": None}), 200, {"Content-Type": "application/json"}
+
+
+@app.route("/api/tabpfn-stats")
+def tabpfn_stats_api():
+    """Return TabPFN nightly walk-forward accuracy stats."""
+    if not _logged_in():
+        return {"error": "unauthorized"}, 401
+    path = os.path.join(os.path.dirname(__file__), "..", "performance", "tabpfn_stats.json")
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return json.dumps(data, default=str), 200, {"Content-Type": "application/json"}
+    except Exception:
+        return json.dumps({
+            "dir_accuracy_1d": None,
+            "dir_accuracy_5d": None,
+            "mae_1d": None,
+            "mae_5d": None,
+            "n_evaluated": 0,
+            "last_run": None,
+        }), 200, {"Content-Type": "application/json"}
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────

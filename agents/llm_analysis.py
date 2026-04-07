@@ -12,7 +12,7 @@ Complements the deterministic TechnicalAgent by recognizing:
 Returns a directional bias (bull/bear/neutral) with confidence and key levels.
 """
 
-from typing import Literal
+from typing import Literal, Optional
 import json
 import pandas as pd
 import anthropic
@@ -23,9 +23,8 @@ from utils.logger import get_logger
 logger = get_logger(__name__)
 
 ANALYSIS_PROMPT = """\
-You are an expert technical analyst and options trader specializing in single-leg \
-directional options (long calls and long puts). Analyze the following daily OHLCV \
-data for {ticker}.
+You are a quantitative options trader. Analyze this daily OHLCV data for {ticker} \
+and estimate the PROBABILITY of a significant directional move — not just the direction.
 
 Recent 20-day OHLCV (oldest first, newest last):
 {ohlcv_text}
@@ -38,23 +37,30 @@ Context:
 - 5-day price change: {chg_5d:+.2%}
 - 10-day price change: {chg_10d:+.2%}
 
-Perform a thorough analysis:
-1. Identify the primary trend structure (bull/bear/neutral)
-2. Assess recent momentum character — is price accelerating, decelerating, or stalling?
-3. Identify candle-level patterns in the last 5 bars (hammer, engulfing, doji, etc.)
-4. Find 3-5 key support and resistance levels from the data
-5. Determine if this setup is suitable for buying a single-leg call or put option:
-   - calls require clear upward momentum, price above key MAs, buyers in control
-   - puts require clear downward pressure, distribution, sellers in control
-   - skip if price is rangebound, trend is ambiguous, or volume doesn't confirm
+Your task:
+1. Determine the primary direction: bull, bear, or neutral
+2. Estimate the probability (0.0–1.0) that this stock moves ≥3% in that direction
+   within the next 10 trading days
+3. Identify candle-level patterns in the last 5 bars
+4. Find 3–5 key support/resistance levels
+5. Assess whether buying a single-leg call or put is suitable now
+
+Probability calibration — be conservative and discriminating:
+- Ranging / no clear trend, low volume: 0.20–0.35
+- Mild directional lean, moderate confirmation: 0.35–0.50
+- Clear trend with volume confirmation: 0.50–0.62
+- Strong momentum, breakout, multiple confirmations: 0.62–0.72
+- Avoid defaulting to 0.50–0.55 for everything — that produces no signal
+- A 3% move in 10 days requires roughly 0.3%/day sustained — most stocks don't do this
 
 Respond with valid JSON only — no markdown:
 {{
   "bias": "bull" | "bear" | "neutral",
-  "analysis": "<2-3 sentences — lead with momentum character, then key structure>",
+  "probability": <0.0 to 1.0, probability of ≥3% move in bias direction within 10 days>,
+  "analysis": "<2-3 sentences — lead with momentum character and what would need to happen for the move>",
   "key_levels": [<price1>, <price2>, <price3>],
   "pattern": "<specific pattern name or 'none'>",
-  "confidence": <0.0 to 1.0>,
+  "confidence": <0.0 to 1.0, how certain you are in the probability estimate>,
   "options_suitable": true | false,
   "options_note": "<1 sentence on why call/put is or isn't suitable here>"
 }}
@@ -68,6 +74,7 @@ class LLMSignal(BaseModel):
     key_levels: list[float]
     pattern: str = "none"
     confidence: float = 0.5
+    probability: Optional[float] = None  # P(≥3% move in bias direction within 10 days)
     options_suitable: bool = True
     options_note: str = ""
 
@@ -117,6 +124,9 @@ class LLMAnalysisAgent:
                     raw = raw[4:]
             data = json.loads(raw)
 
+            raw_prob = data.get("probability")
+            probability = float(raw_prob) if raw_prob is not None else None
+
             signal = LLMSignal(
                 ticker=ticker,
                 bias=data.get("bias", "neutral"),
@@ -124,12 +134,14 @@ class LLMAnalysisAgent:
                 key_levels=[float(x) for x in data.get("key_levels", [])],
                 pattern=data.get("pattern", "none"),
                 confidence=float(data.get("confidence", 0.5)),
+                probability=probability,
                 options_suitable=bool(data.get("options_suitable", True)),
                 options_note=data.get("options_note", ""),
             )
+            prob_str = f" | p(move)={signal.probability:.2f}" if signal.probability is not None else ""
             logger.info(
-                f"[LLMAnalysisAgent] {ticker}: {signal.bias} ({signal.confidence:.2f}) | "
-                f"pattern={signal.pattern} | options_suitable={signal.options_suitable}"
+                f"[LLMAnalysisAgent] {ticker}: {signal.bias} ({signal.confidence:.2f})"
+                f"{prob_str} | pattern={signal.pattern} | options_suitable={signal.options_suitable}"
             )
             return signal
 
