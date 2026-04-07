@@ -285,12 +285,16 @@ class TestSpyBearPenalty:
         sig_unknown = agent.run("TEST", ohlcv, chain, spy_trend="unknown", risk_params=rp)
         sig_bear = agent.run("TEST", ohlcv, chain, spy_trend="bear", risk_params=rp)
 
-        # If both resolve to buy_put, their scores must be identical
-        if sig_unknown.direction == "buy_put" and sig_bear.direction == "buy_put":
-            assert sig_unknown.signal_score == sig_bear.signal_score, (
-                f"Put score must be unaffected by bear trend; "
-                f"unknown={sig_unknown.signal_score}, bear={sig_bear.signal_score}"
-            )
+        assert sig_unknown.direction == "buy_put", (
+            f"Expected buy_put, got {sig_unknown.direction} (skip: {sig_unknown.skip_reason})"
+        )
+        assert sig_bear.direction == "buy_put", (
+            f"Expected buy_put, got {sig_bear.direction} (skip: {sig_bear.skip_reason})"
+        )
+        assert sig_unknown.signal_score == sig_bear.signal_score, (
+            f"Put score must be unaffected by bear trend; "
+            f"unknown={sig_unknown.signal_score}, bear={sig_bear.signal_score}"
+        )
 
     def test_call_in_bear_with_high_score_still_passes_gate_d(self):
         """A strong call setup in bear market must pass Gate D despite the -2 penalty."""
