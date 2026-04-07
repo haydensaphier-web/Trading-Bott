@@ -119,3 +119,55 @@ def test_query_edge_returns_none_when_conn_closed(tmp_path):
     pm.close()
     fp = pm.build_fingerprint("Tech", 30.0, 1.0, "normal", "bull", "buy_call")
     assert pm.query_edge(fp) is None
+
+
+def test_tracker_record_close_calls_pattern_memory(tmp_path):
+    """record_close must call pattern_memory.record_outcome with correct fingerprint."""
+    from unittest.mock import MagicMock
+    from performance.tracker import PerformanceTracker
+    import performance.tracker as t_mod
+    from agents.quant_signal import QuantSignal
+
+    orig_trades  = t_mod.TRADES_FILE
+    orig_weights = t_mod.WEIGHTS_FILE
+    orig_risk    = t_mod.RISK_PARAMS_FILE
+    t_mod.TRADES_FILE    = str(tmp_path / "trades.json")
+    t_mod.WEIGHTS_FILE   = str(tmp_path / "weights.json")
+    t_mod.RISK_PARAMS_FILE = str(tmp_path / "risk_params.json")
+
+    tracker = PerformanceTracker()
+    qs = QuantSignal(
+        ticker="AAPL", direction="buy_call", skip_reason="",
+        adx=32.0, iv_rv_ratio=0.95, sector="Technology",
+        regime="normal", spy_trend="bull",
+        volatility_gate=True, trend_gate=True, momentum_gate=True,
+    )
+    tracker.record_open(
+        ticker="AAPL",
+        action="buy_call",
+        option_symbol="AAPL260101C00200000",
+        expiry="2026-01-01",
+        strike=200.0,
+        delta=0.35,
+        premium=150.0,
+        contracts=1,
+        entry_stock_price=198.0,
+        signals={},
+        bull_bear_score=0.70,
+        quant_signal=qs,
+    )
+
+    mock_pm = MagicMock()
+    tracker.set_pattern_memory(mock_pm)
+    tracker.record_close("AAPL260101C00200000", 0.25, "take_profit")
+
+    mock_pm.record_outcome.assert_called_once()
+    call_args = mock_pm.record_outcome.call_args
+    fingerprint, pnl_pct = call_args[0]
+    assert "technology" in fingerprint
+    assert "buy_call" in fingerprint
+    assert pnl_pct == pytest.approx(0.25)
+
+    t_mod.TRADES_FILE    = orig_trades
+    t_mod.WEIGHTS_FILE   = orig_weights
+    t_mod.RISK_PARAMS_FILE = orig_risk

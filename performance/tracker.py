@@ -134,6 +134,11 @@ class PerformanceTracker:
         self._recovery_mode: bool = bool(
             self._risk_params.get("drawdown_recovery_mode", False)
         )
+        self._pattern_memory = None  # set via set_pattern_memory() after construction
+
+    def set_pattern_memory(self, pm) -> None:
+        """Wire a PatternMemory instance for outcome recording. Call once after construction."""
+        self._pattern_memory = pm
 
     # ── Public API ─────────────────────────────────────────────────────────────
 
@@ -238,6 +243,10 @@ class PerformanceTracker:
         quant_signal=None,
         order_id: str | None = None,
         submitted_at: str | None = None,
+        expiry: str | None = None,
+        strike: float | None = None,
+        delta: float | None = None,
+        entry_stock_price: float | None = None,
     ):
         """Save a newly opened trade with its agent signals."""
         closed_count = sum(1 for t in self._trades if t["closed"])
@@ -343,6 +352,21 @@ class PerformanceTracker:
         )
         self._update_weights(trade)
         self._run_stat_engine_if_ready()
+
+        # ── Pattern memory outcome recording ──────────────────────────────────────
+        if self._pattern_memory is not None:
+            qs = trade.get("quant") or {}
+            if qs:
+                from agents.pattern_memory import PatternMemory as _PM
+                fp = _PM.build_fingerprint(
+                    sector=qs.get("sector"),
+                    adx=qs.get("adx"),
+                    iv_rv_ratio=qs.get("iv_rv_ratio"),
+                    regime=qs.get("regime", "normal"),
+                    spy_trend=qs.get("spy_trend", "unknown"),
+                    direction=trade.get("action", ""),
+                )
+                self._pattern_memory.record_outcome(fp, pnl_pct)
 
     def get_open_trades(self) -> list[dict]:
         """Return all trades currently marked as open (closed=False)."""
