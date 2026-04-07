@@ -7,7 +7,10 @@ Usage:
 """
 import argparse
 import asyncio
+import datetime
+import json
 import os
+import pathlib
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -49,7 +52,29 @@ _tracker.set_pattern_memory(_pattern_memory)
 _alpaca_client = AlpacaClient()
 
 # Ticker cooldown — no re-entry on a ticker that lost today
-_ticker_cooldown: dict[str, str] = {}  # ticker -> date when it was cooled down
+_ticker_cooldown: dict[str, str] = {}  # populated by _load_cooldown() below
+
+_COOLDOWN_PATH = pathlib.Path("performance/cooldown.json")
+
+def _load_cooldown() -> dict[str, str]:
+    """Load persisted cooldown dict, discarding stale entries from previous days."""
+    if not _COOLDOWN_PATH.exists():
+        return {}
+    try:
+        data = json.loads(_COOLDOWN_PATH.read_text())
+        today = datetime.date.today().isoformat()
+        return {k: v for k, v in data.items() if v == today}
+    except Exception:
+        return {}
+
+def _save_cooldown() -> None:
+    """Persist the current cooldown dict to disk."""
+    try:
+        _COOLDOWN_PATH.write_text(json.dumps(_ticker_cooldown))
+    except Exception as exc:
+        logger.warning(f"[Main] Failed to persist cooldown: {exc}")
+
+_ticker_cooldown = _load_cooldown()
 
 from dataclasses import dataclass as _dataclass
 
@@ -1011,6 +1036,7 @@ async def hard_stop_monitor(dry_run: bool = False):
                     from datetime import date as _date
                     today_str = _date.today().isoformat()
                     _ticker_cooldown[parse_occ_ticker(pos.symbol)] = today_str
+                    _save_cooldown()
 
             # 2. Fast trail: was profitable, reversing sharply
             # Peak is populated by the 15-min sl_tp_monitor (SmartPositionMonitor class-level state).
@@ -1155,6 +1181,7 @@ async def accelerated_stop_monitor(dry_run: bool = False):
                         # Cooldown: block same ticker re-entry today
                         from datetime import date as _date_accel
                         _ticker_cooldown[parse_occ_ticker(symbol)] = _date_accel.today().isoformat()
+                        _save_cooldown()
                     del _at_risk_hit[symbol]
             else:
                 # Position recovered above threshold — reset counter
@@ -1201,6 +1228,7 @@ async def sl_tp_monitor(dry_run: bool = False):
                 if sig.action == "stop" and sig.pnl_pct < 0:
                     ticker = parse_occ_ticker(sig.symbol)
                     _ticker_cooldown[ticker] = today_str
+                    _save_cooldown()
                     logger.info(f"[Main] Cooldown set: {ticker} — no re-entry today")
         elif sig.action == "trail":
             thesis_note = f" | thesis={sig.thesis_score}" if sig.thesis_score is not None else ""

@@ -1,6 +1,7 @@
 """Tests for the three critical profitability fixes."""
 import sys
 import os
+import datetime
 import pandas as pd
 import numpy as np
 import pytest
@@ -351,3 +352,46 @@ class TestPlaceWinnerValidation:
             out = agent.place_winner(result)
 
         assert out.success is True
+
+
+class TestCooldownPersistence:
+    """R3: Cooldown dict must survive bot restarts via disk persistence."""
+
+    def test_save_and_load_cooldown(self, tmp_path, monkeypatch):
+        """_save_cooldown writes to disk; _load_cooldown restores the same entries."""
+        import main
+        from main import _load_cooldown, _save_cooldown
+
+        fake_path = tmp_path / "cooldown.json"
+        monkeypatch.setattr(main, "_COOLDOWN_PATH", fake_path)
+
+        today = datetime.date.today().isoformat()
+        monkeypatch.setattr(main, "_ticker_cooldown", {"AAPL": today, "TSLA": today})
+
+        _save_cooldown()
+        assert fake_path.exists()
+
+        loaded = _load_cooldown()
+        assert loaded == {"AAPL": today, "TSLA": today}
+
+    def test_load_cooldown_filters_stale_entries(self, tmp_path, monkeypatch):
+        """_load_cooldown must discard entries from previous days."""
+        import main
+        from main import _load_cooldown, _save_cooldown
+
+        fake_path = tmp_path / "cooldown.json"
+        monkeypatch.setattr(main, "_COOLDOWN_PATH", fake_path)
+
+        today = datetime.date.today().isoformat()
+        yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+
+        monkeypatch.setattr(main, "_ticker_cooldown", {
+            "AAPL": today,
+            "MSFT": yesterday,
+        })
+        _save_cooldown()
+
+        loaded = _load_cooldown()
+        assert "AAPL" in loaded
+        assert "MSFT" not in loaded
+        assert loaded == {"AAPL": today}
