@@ -24,6 +24,7 @@ from typing import Optional
 from agents.quant_signal import QuantSignalAgent, QuantSignal, SECTOR_ETF_MAP, TICKER_SECTOR_MAP
 from agents.execution import ExecutionAgent, ExecutionResult
 from agents.alerts import AlertsAgent
+from agents.pattern_memory import PatternMemory as _PatternMemory
 from broker.order_manager import TradeDecision
 from data.market_data import MarketDataClient
 from data.options_chain import OptionsChainClient
@@ -81,6 +82,7 @@ class Orchestrator:
         sector_label: str | None = None,
         breadth_weak: bool = False,
         regime_obj=None,
+        pattern_memory=None,
     ):
         self._market_data = MarketDataClient()
         self._options_chain = OptionsChainClient()
@@ -97,6 +99,7 @@ class Orchestrator:
         self._earnings_cache_date: str = ""
         self._full_signal_cache: dict[str, QuantSignal] = {}  # A3: full QuantSignal per ticker
         self._ohlcv_cache: dict = {}       # TabPFN: reuse bars fetched in analyze_ticker
+        self._pattern_memory = pattern_memory  # PatternMemory | None
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -271,6 +274,29 @@ class Orchestrator:
                 result.skipped.append({"ticker": ticker, "reason": dec.reasoning})
                 continue
 
+            # ── Pattern memory gate ───────────────────────────────────────────
+            if self._pattern_memory is not None:
+                full_sig = self._full_signal_cache.get(ticker)
+                if full_sig is not None:
+                    fp = _PatternMemory.build_fingerprint(
+                        sector=full_sig.sector,
+                        adx=full_sig.adx,
+                        iv_rv_ratio=full_sig.iv_rv_ratio,
+                        regime=regime,
+                        spy_trend=self._spy_ema200_trend,
+                        direction=full_sig.direction,
+                    )
+                    edge = self._pattern_memory.query_edge(fp)
+                    if edge is not None and edge["win_rate"] < 0.35 and edge["sample_count"] >= 10:
+                        reason = (
+                            f"Pattern gate: {edge['win_rate']:.0%} win rate "
+                            f"on {edge['sample_count']} similar setups"
+                        )
+                        logger.info("[Orchestrator] %s: blocked by pattern gate -- %s", ticker, reason)
+                        result.skipped.append({"ticker": ticker, "reason": reason})
+                        continue
+            # ── End pattern gate ──────────────────────────────────────────────
+
             # Reconstruct QuantSignal for ranking (from cached signals dict)
             cached_signal = self._get_cached_signal(ticker)
             candidates.append((dec, cached_signal))
@@ -327,17 +353,6 @@ class Orchestrator:
                     f"[Orchestrator] ✅ {decision.ticker}: {decision.action} | "
                     f"symbol={exec_result.option_symbol} cost=${exec_result.total_cost:.0f}"
                 )
-
-        # Fire alerts (non-blocking)
-        try:
-            await asyncio.to_thread(
-                self._alerts.send_scan_summary,
-                result.execution_results,
-                result.skipped,
-                dry_run=dry_run,
-            )
-        except Exception as e:
-            logger.warning(f"[Orchestrator] Alert send failed: {e}")
 
         logger.info(
             f"[Orchestrator] Scan complete | "
