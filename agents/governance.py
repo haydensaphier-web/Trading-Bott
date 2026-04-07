@@ -52,7 +52,7 @@ PARAM_BOUNDS: dict[str, tuple[float, float]] = {
     "adx_threshold":          (15.0,  35.0),
     "roc_threshold":          (0.0,    3.0),
     "volume_threshold":       (0.5,    2.0),
-    "stop_loss_pct":          (-0.55, -0.08),
+    "stop_loss_pct":          (-0.35, -0.08),
     "take_profit_pct":        (0.25,   2.00),
     "breakeven_threshold":    (0.04,   0.25),
     "trail_trigger_ratio":    (0.25,   0.70),

@@ -166,8 +166,8 @@ def _load_risk_params() -> dict:
 _adaptive = _load_risk_params()
 
 # ── Base thresholds (overridden by learned values) ────────────────────────────
-BASE_STOP_LOSS_PCT   = _adaptive.get("stop_loss_pct", -0.40)
-BASE_TAKE_PROFIT_PCT = _adaptive.get("take_profit_pct", 0.75)
+BASE_STOP_LOSS_PCT   = _adaptive.get("stop_loss_pct", -0.15)
+BASE_TAKE_PROFIT_PCT = _adaptive.get("take_profit_pct", 0.45)
 BREAKEVEN_THRESHOLD  = _adaptive.get("breakeven_threshold", 0.05)
 BREAKEVEN_MIN_CHECKS = _adaptive.get("breakeven_min_checks", 3)
 

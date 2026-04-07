@@ -67,8 +67,8 @@ MAX_WEIGHT_HISTORY  = 500
 DEFAULT_RISK_PARAMS: dict = {
     "breakeven_threshold": 0.05,     # don't stop winners below this gain %
     "breakeven_min_checks": 3,       # must have been checked N times before breakeven stop
-    "stop_loss_pct": -0.25,          # tightened from -0.40 — avg win is ~3%, can't risk 40%
-    "take_profit_pct": 0.50,
+    "stop_loss_pct": -0.15,          # 3:1 R/R target: SL=-15% / TP=+45% breaks even at ~25% win rate
+    "take_profit_pct": 0.45,
     "trail_trigger_ratio": 0.35,
     "hold_threshold": 55,            # overnight hold score threshold (0-100)
     "eod_tp_scale": {15: 0.20, 14: 0.35},
@@ -629,7 +629,7 @@ class PerformanceTracker:
                     f"avg loss {avg_loss:.1%} gaps through stop"
                 )
             elif median_loss > old_sl + 0.10 and len(wins) > len(losses):
-                new_sl = max(old_sl - 0.03, -0.55)
+                new_sl = max(old_sl - 0.03, -0.35)
                 notes.append(
                     f"Stop loosened {old_sl:.0%} -> {new_sl:.0%}: "
                     f"median loss {median_loss:.1%} above stop, win rate positive"
@@ -640,7 +640,7 @@ class PerformanceTracker:
             new_sl = old_sl
 
         SL_FLOOR = -0.10
-        SL_CEIL  = -0.55
+        SL_CEIL  = -0.35
         new_sl = min(new_sl, SL_FLOOR)
         new_sl = max(new_sl, SL_CEIL)
 

@@ -43,7 +43,7 @@ _SKILL_PATH = os.path.join(
 
 # Safety rails — LLM cannot push params outside these bounds
 PARAM_BOUNDS = {
-    "stop_loss_pct":        (-0.08, -0.55),   # (max/loosest, min/tightest)
+    "stop_loss_pct":        (-0.08, -0.35),   # (max/loosest, min/tightest)
     "take_profit_pct":      (0.25,   2.00),
     "breakeven_threshold":  (0.04,   0.25),
     "trail_trigger_ratio":  (0.25,   0.70),

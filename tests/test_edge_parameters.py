@@ -86,3 +86,90 @@ class TestSignalGateThresholds:
             f"(score={signal.signal_score}, gates: vol={signal.volatility_gate}, "
             f"trend={signal.trend_gate}, mom={signal.momentum_gate})"
         )
+
+
+class TestRiskRewardRatio:
+    """P6: SL/TP must provide at least 3:1 R/R (breaks even at ~25% win rate)."""
+
+    def _load_risk_params(self):
+        import json, os
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "performance", "risk_params.json")
+        return json.load(open(path))
+
+    def test_stop_loss_in_risk_params(self):
+        """risk_params.json stop_loss_pct must be -0.15 (tightened from -0.20)."""
+        rp = self._load_risk_params()
+        assert rp["stop_loss_pct"] == -0.15, (
+            f"stop_loss_pct should be -0.15, got {rp['stop_loss_pct']}"
+        )
+
+    def test_take_profit_in_risk_params(self):
+        """risk_params.json take_profit_pct must be 0.45 (raised from 0.25)."""
+        rp = self._load_risk_params()
+        assert rp["take_profit_pct"] == 0.45, (
+            f"take_profit_pct should be 0.45, got {rp['take_profit_pct']}"
+        )
+
+    def test_rr_ratio_at_least_3_to_1(self):
+        """R/R ratio (TP / abs(SL)) must be >= 3.0."""
+        rp = self._load_risk_params()
+        sl = abs(rp["stop_loss_pct"])
+        tp = rp["take_profit_pct"]
+        rr = tp / sl
+        assert rr >= 3.0, (
+            f"R/R ratio should be >= 3.0, got {rr:.2f} (SL={rp['stop_loss_pct']}, TP={tp})"
+        )
+
+    def test_default_risk_params_updated(self):
+        """DEFAULT_RISK_PARAMS in tracker.py must match the new SL/TP values."""
+        from performance.tracker import DEFAULT_RISK_PARAMS
+        assert DEFAULT_RISK_PARAMS["stop_loss_pct"] == -0.15, (
+            f"DEFAULT_RISK_PARAMS stop_loss_pct should be -0.15, got {DEFAULT_RISK_PARAMS['stop_loss_pct']}"
+        )
+        assert DEFAULT_RISK_PARAMS["take_profit_pct"] == 0.45, (
+            f"DEFAULT_RISK_PARAMS take_profit_pct should be 0.45, got {DEFAULT_RISK_PARAMS['take_profit_pct']}"
+        )
+
+    def test_sl_ceil_tightened(self):
+        """EOD learning SL_CEIL must be -0.35 (was -0.55 — too deep for options with theta decay)."""
+        import os
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "performance", "tracker.py")
+        source = open(path).read()
+        assert "SL_CEIL  = -0.35" in source or "SL_CEIL = -0.35" in source, (
+            "SL_CEIL in tracker.py must be -0.35 (tightened from -0.55)"
+        )
+
+    def test_position_monitor_base_stop_loss_default(self):
+        """position_monitor.py BASE_STOP_LOSS_PCT fallback must be -0.15."""
+        import os
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "agents", "position_monitor.py")
+        source = open(path).read()
+        assert '("stop_loss_pct", -0.15)' in source, (
+            "position_monitor.py BASE_STOP_LOSS_PCT fallback should be -0.15"
+        )
+
+    def test_position_monitor_base_take_profit_default(self):
+        """position_monitor.py BASE_TAKE_PROFIT_PCT fallback must be 0.45."""
+        import os
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "agents", "position_monitor.py")
+        source = open(path).read()
+        assert '("take_profit_pct", 0.45)' in source, (
+            "position_monitor.py BASE_TAKE_PROFIT_PCT fallback should be 0.45"
+        )
+
+    def test_risk_manager_base_stop_loss_default(self):
+        """risk_manager.py fallback defaults must match position_monitor.py (no split-brain)."""
+        import os
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "agents", "risk_manager.py")
+        source = open(path).read()
+        assert '("stop_loss_pct", -0.15)' in source, (
+            "risk_manager.py BASE_STOP_LOSS_PCT fallback should be -0.15 (matches position_monitor.py)"
+        )
+        assert '("take_profit_pct", 0.45)' in source, (
+            "risk_manager.py BASE_TAKE_PROFIT_PCT fallback should be 0.45 (matches position_monitor.py)"
+        )
