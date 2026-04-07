@@ -177,6 +177,25 @@ def market_is_open() -> bool:
         return False
 
 
+def market_had_session_today() -> bool:
+    """Return True if the market had a trading session today (handles half-days)."""
+    from alpaca.trading.client import TradingClient
+    from alpaca.trading.requests import GetCalendarRequest
+    import datetime as _dt
+    try:
+        client = TradingClient(
+            api_key=config.ALPACA_API_KEY,
+            secret_key=config.ALPACA_SECRET_KEY,
+            paper=True,
+        )
+        today = _dt.date.today().isoformat()
+        cal = client.get_calendar(GetCalendarRequest(start=today, end=today))
+        return len(cal) > 0
+    except Exception as exc:
+        logger.warning(f"[Main] market_had_session_today failed: {exc} — assuming True")
+        return True  # fail-safe: don't skip EOD work on error
+
+
 def _check_vix_entry_gate(vix: float, vix9d_ratio: float, threshold: float) -> bool:
     """
     Returns True (blocked) if VIX is elevated AND the short-end fear spike is confirmed.
@@ -1294,8 +1313,8 @@ async def hold_decision_monitor(dry_run: bool = False):
 
 async def eod_monitor(dry_run: bool = False):
     """3:45 PM ET — close positions not held overnight; run EOD learning."""
-    if not dry_run and not await asyncio.to_thread(market_is_open):
-        logger.info("[Main] Market is closed — skipping EOD monitor")
+    if not dry_run and not await asyncio.to_thread(market_had_session_today):
+        logger.info("[Main] No market session today — skipping EOD monitor")
         return
 
     logger.info("=" * 60)

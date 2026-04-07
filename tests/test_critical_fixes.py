@@ -395,3 +395,33 @@ class TestCooldownPersistence:
         assert "AAPL" in loaded
         assert "MSFT" not in loaded
         assert loaded == {"AAPL": today}
+
+
+class TestEodCalendarFix:
+    """Tests for the market_had_session_today helper (R4 fix)."""
+
+    def test_market_had_session_today_returns_true_when_calendar_has_entry(self, monkeypatch):
+        """Returns True when Alpaca calendar returns at least one entry for today."""
+        from unittest.mock import MagicMock, patch
+        from main import market_had_session_today
+
+        mock_client = MagicMock()
+        mock_client.get_calendar.return_value = [MagicMock()]  # one calendar entry
+
+        with patch("alpaca.trading.client.TradingClient", return_value=mock_client):
+            result = market_had_session_today()
+
+        assert result is True
+
+    def test_market_had_session_today_returns_false_on_holiday(self, monkeypatch):
+        """Returns False when Alpaca calendar returns empty list (holiday/weekend)."""
+        from unittest.mock import MagicMock, patch
+        from main import market_had_session_today
+
+        mock_client = MagicMock()
+        mock_client.get_calendar.return_value = []  # no session today
+
+        with patch("alpaca.trading.client.TradingClient", return_value=mock_client):
+            result = market_had_session_today()
+
+        assert result is False
