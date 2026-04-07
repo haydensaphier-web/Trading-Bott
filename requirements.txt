@@ -8,4 +8,5 @@ python-dotenv>=1.0.0
 pydantic>=2.0.0
 flask>=3.0.0
 quantstats>=0.0.62
-tabpfn>=2.0.0
+tabpfn>=2.0.0,<3.0.0
+code-review-graph==2.2.1
