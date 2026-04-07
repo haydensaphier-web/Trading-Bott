@@ -36,6 +36,18 @@ logger = get_logger(__name__)
 # ── Instance-level cache (not module-level — prevents stale decisions across scans) ──
 _CACHE_TTL_SECONDS = 55   # just under 1 minute — one scan's worth
 
+_SCORE_SATURATION = 20  # signal_score values above this all yield max conviction (~top-3-factor setup)
+
+
+def _compute_bull_bear_score(signal_score: int, direction: str) -> float:
+    """Map quant signal_score to conviction score.
+
+    Calls:  [0.50, 0.95] — score=min_signal_score(4) → ~0.59, score=20 → 0.95
+    Puts:   [0.05, 0.50] — score=min_signal_score(4) → ~0.41, score=20 → 0.05
+    """
+    pct = min(1.0, signal_score / _SCORE_SATURATION)
+    return 0.50 + pct * 0.45 if direction == "buy_call" else 0.50 - pct * 0.45
+
 
 class ScanResult:
     """Result object returned by run_watchlist — backward compatible with main.py."""
@@ -198,7 +210,7 @@ class Orchestrator:
                 action=signal.direction,
                 ticker=ticker,
                 reasoning=reasoning,
-                bull_bear_score=0.70 if signal.direction == "buy_call" else 0.30,
+                bull_bear_score=round(_compute_bull_bear_score(signal.signal_score, signal.direction), 4),
                 signals={
                     "iv_rv_ratio":    signal.iv_rv_ratio,
                     "adx":            signal.adx,

@@ -116,3 +116,74 @@ class TestGateDEnforcement:
                     f"min_score={min_score}: signal_score_gate should be False when "
                     f"momentum_gate=False, got {signal.signal_score_gate}"
                 )
+
+
+class TestConvictionScoreProportional:
+    """P2: bull_bear_score must be proportional to signal_score, not hardcoded."""
+
+    def _score_for_signal_score(self, signal_score: int, direction: str) -> float:
+        """Use production formula — tests break if coefficients change."""
+        from orchestrator import _compute_bull_bear_score
+        return _compute_bull_bear_score(signal_score, direction)
+
+    def test_minimum_score_barely_passes_conviction_gate(self):
+        """score=4 (default min) → bull_bear_score just above 0.58 for calls."""
+        bs = self._score_for_signal_score(4, "buy_call")
+        assert bs >= 0.58, f"min-score call should pass conviction gate, got {bs:.3f}"
+        assert bs < 0.65, f"min-score call should barely pass gate, not {bs:.3f}"
+
+    def test_minimum_score_put_barely_passes_conviction_gate(self):
+        """score=4 (default min) → bull_bear_score just below 0.42 for puts."""
+        bs = self._score_for_signal_score(4, "buy_put")
+        assert bs <= 0.42, f"min-score put should pass conviction gate, got {bs:.3f}"
+        assert bs > 0.35, f"min-score put should barely pass gate, not {bs:.3f}"
+
+    def test_high_score_well_above_threshold(self):
+        """score=12 → call at 0.77, well above 0.58; research weakening has margin."""
+        bs = self._score_for_signal_score(12, "buy_call")
+        assert bs >= 0.77, f"score=12 call should be ~0.77, got {bs:.3f}"
+
+    def test_score_zero_below_threshold(self):
+        """score=0 → call at 0.50 which fails the 0.58 conviction gate."""
+        bs = self._score_for_signal_score(0, "buy_call")
+        assert bs < 0.58, f"score=0 call should fail conviction gate, got {bs:.3f}"
+
+    def test_orchestrator_produces_proportional_score(self):
+        """Integration smoke test — wired correctly if a gate-passing signal is produced.
+
+        NOTE: Synthetic _make_ohlcv() data does not satisfy all quant gates in CI,
+        so decision.action is typically 'skip' and the assertion body is not entered.
+        The 4 formula tests above are the real regression guard for the formula.
+        """
+        import asyncio
+        from unittest.mock import patch, MagicMock
+        from orchestrator import Orchestrator
+
+        ohlcv = _make_ohlcv()
+        chain = _make_options_chain("TEST", 130.0)
+
+        orch = Orchestrator()
+        orch.scan_time = ""  # required by analyze_ticker when called standalone
+
+        # Patch internal data clients so no real network calls happen
+        with patch.object(orch._market_data, "get_ohlcv", return_value=ohlcv), \
+             patch.object(orch._options_chain, "get_chain", return_value=chain), \
+             patch.object(orch._market_data, "get_intraday", side_effect=Exception("no intraday")):
+            # Override risk_params to disable thresholds so signal can pass gates
+            with patch.object(orch, "_load_risk_params", return_value={
+                "min_signal_score": 0, "IV_RV_THRESHOLD": 2.0,
+                "ADX_THRESHOLD": 0.0, "ROC_THRESHOLD": 0.0,
+            }):
+                decision = asyncio.run(orch.analyze_ticker("TEST"))
+
+        if decision.action in ("buy_call", "buy_put"):
+            # Must NOT be the old hardcoded 0.70 / 0.30
+            assert decision.bull_bear_score not in (0.70, 0.30), (
+                f"bull_bear_score should be proportional, not hardcoded; "
+                f"got {decision.bull_bear_score}"
+            )
+            # Must be in valid range
+            if decision.action == "buy_call":
+                assert 0.50 <= decision.bull_bear_score <= 0.95
+            else:
+                assert 0.05 <= decision.bull_bear_score <= 0.50
