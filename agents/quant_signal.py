@@ -721,12 +721,8 @@ class QuantSignalAgent:
                 elif di_direction == "buy_put" and current > ema200:
                     skip_reason = f"PUT blocked: price ${current:.2f} > EMA200 ${ema200:.2f}"
                 else:
-                    # Regime: bear trend blocks calls
-                    if spy_trend == "bear" and di_direction == "buy_call":
-                        skip_reason = "CALL blocked: SPY macro trend is BEAR"
-                    else:
-                        direction = di_direction
-                        trend_gate = True
+                    direction = di_direction
+                    trend_gate = True
 
         # ── Gate A: Volatility Edge ───────────────────────────────────────────
         # Threshold ≥ 99 is a sentinel used by the backtester to bypass this
@@ -915,6 +911,10 @@ class QuantSignalAgent:
             # Puts are unaffected (weak breadth is confirming for bear direction)
             if breadth_weak and direction == "buy_call":
                 score -= 1
+
+            # SPY macro bear penalty (-2 for calls) — unfavorable macro regime
+            if spy_trend == "bear" and direction == "buy_call":
+                score -= 2
 
             # HV percentile rank (+2) — buying options when vol is historically cheap
             hv_rank_v = _hv_pct_rank(ohlcv, rv_v)

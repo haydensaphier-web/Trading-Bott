@@ -173,3 +173,145 @@ class TestRiskRewardRatio:
         assert '("take_profit_pct", 0.45)' in source, (
             "risk_manager.py BASE_TAKE_PROFIT_PCT fallback should be 0.45 (matches position_monitor.py)"
         )
+
+
+class TestSpyBearPenalty:
+    """P7: SPY bear macro trend should apply -2 score penalty to calls (not block them)."""
+
+    def _make_ohlcv(self, bars=260):
+        """Uptrend OHLCV fixture: 260 bars, price well above EMA200, ROC ≥ 1.5%."""
+        import pandas as pd
+        import numpy as np
+        dates = pd.date_range("2025-01-01", periods=bars)
+        # Strong uptrend: start at 100, end ~145 with a clear +2% last-5-day move
+        close = list(np.linspace(100, 140, bars - 5)) + [140, 141, 141.5, 142, 142.8]
+        df = pd.DataFrame({
+            "open":   [c * 0.99 for c in close],
+            "high":   [c * 1.015 for c in close],
+            "low":    [c * 0.985 for c in close],
+            "close":  close,
+            "volume": [2_000_000] * bars,
+        }, index=dates)
+        return df
+
+    def _make_chain(self):
+        """Options chain fixture with a valid call contract."""
+        import pandas as pd
+        expiry = (pd.Timestamp.today() + pd.Timedelta(days=14)).strftime("%Y-%m-%d")
+        return pd.DataFrame([{
+            "symbol": f"TEST{expiry.replace('-', '')}C00150000",
+            "expiration": expiry,
+            "strike": 150.0,
+            "option_type": "call",
+            "delta": 0.35,
+            "bid": 1.20,
+            "ask": 1.30,
+            "iv": 0.22,
+            "open_interest": 600,
+            "volume": 150,
+        }])
+
+    def _base_rp(self, min_score=0):
+        """Risk params that bypass most gates so we can isolate the bear penalty."""
+        return {
+            "roc_threshold": 1.5,
+            "iv_rv_threshold": 99.0,   # bypass vol gate (sentinel)
+            "adx_threshold": 0.0,
+            "volume_threshold": 0.0,
+            "min_signal_score": min_score,
+        }
+
+    def test_bear_trend_penalizes_call_by_2(self):
+        """Call in bear market must score exactly -2 lower than call in unknown market."""
+        from agents.quant_signal import QuantSignalAgent
+        agent = QuantSignalAgent()
+        ohlcv = self._make_ohlcv()
+        chain = self._make_chain()
+        rp = self._base_rp(min_score=-10)  # very low threshold so Gate D always passes
+
+        sig_unknown = agent.run("TEST", ohlcv, chain, spy_trend="unknown", risk_params=rp)
+        sig_bear = agent.run("TEST", ohlcv, chain, spy_trend="bear", risk_params=rp)
+
+        # Both should produce a direction (not skip), since hard block is removed
+        assert sig_unknown.direction == "buy_call", (
+            f"Expected buy_call for unknown trend, got '{sig_unknown.direction}'"
+        )
+        assert sig_bear.direction == "buy_call", (
+            f"Bear trend should no longer hard-block calls; got '{sig_bear.direction}' "
+            f"(skip_reason={sig_bear.skip_reason})"
+        )
+
+        delta = sig_unknown.signal_score - sig_bear.signal_score
+        assert delta == 2, (
+            f"Bear-trend call should score exactly 2 less than unknown-trend call; "
+            f"got unknown={sig_unknown.signal_score}, bear={sig_bear.signal_score}, delta={delta}"
+        )
+
+    def test_bear_trend_does_not_penalize_put(self):
+        """Put in bear market must not receive the -2 penalty."""
+        import pandas as pd
+        import numpy as np
+        from agents.quant_signal import QuantSignalAgent
+        agent = QuantSignalAgent()
+        rp = self._base_rp(min_score=-10)
+
+        # Build a downtrend so di_direction resolves to buy_put and price > EMA200 is satisfied.
+        bars = 260
+        dates = pd.date_range("2025-01-01", periods=bars)
+        # Downtrend: start at 200, end ~100; last 5 days drop ~2%
+        close = list(np.linspace(200, 105, bars - 5)) + [105, 104.5, 103.8, 103.2, 102.9]
+        ohlcv = pd.DataFrame({
+            "open":   [c * 1.01 for c in close],
+            "high":   [c * 1.015 for c in close],
+            "low":    [c * 0.985 for c in close],
+            "close":  close,
+            "volume": [2_000_000] * bars,
+        }, index=dates)
+
+        expiry = (pd.Timestamp.today() + pd.Timedelta(days=14)).strftime("%Y-%m-%d")
+        chain = pd.DataFrame([{
+            "symbol": f"TEST{expiry.replace('-', '')}P00090000",
+            "expiration": expiry,
+            "strike": 90.0,
+            "option_type": "put",
+            "delta": -0.35,
+            "bid": 1.20,
+            "ask": 1.30,
+            "iv": 0.22,
+            "open_interest": 600,
+            "volume": 150,
+        }])
+
+        sig_unknown = agent.run("TEST", ohlcv, chain, spy_trend="unknown", risk_params=rp)
+        sig_bear = agent.run("TEST", ohlcv, chain, spy_trend="bear", risk_params=rp)
+
+        # If both resolve to buy_put, their scores must be identical
+        if sig_unknown.direction == "buy_put" and sig_bear.direction == "buy_put":
+            assert sig_unknown.signal_score == sig_bear.signal_score, (
+                f"Put score must be unaffected by bear trend; "
+                f"unknown={sig_unknown.signal_score}, bear={sig_bear.signal_score}"
+            )
+
+    def test_call_in_bear_with_high_score_still_passes_gate_d(self):
+        """A strong call setup in bear market must pass Gate D despite the -2 penalty."""
+        from agents.quant_signal import QuantSignalAgent
+        agent = QuantSignalAgent()
+        ohlcv = self._make_ohlcv()
+        chain = self._make_chain()
+        # min_score = 2 means even after -2 penalty, a score of 2+ in unknown would give 0+ in bear
+        # We set min_score low enough that we know the base score passes, and bear score also passes
+        # by checking: unknown_score - 2 >= min_score
+        rp_unknown = self._base_rp(min_score=0)
+        sig_unknown = agent.run("TEST", ohlcv, chain, spy_trend="unknown", risk_params=rp_unknown)
+
+        base_score = sig_unknown.signal_score
+        # Set min_score to (base_score - 2) — this is exactly the bear score, must still pass
+        min_score_for_test = base_score - 2
+        rp_bear = self._base_rp(min_score=min_score_for_test)
+        sig_bear = agent.run("TEST", ohlcv, chain, spy_trend="bear", risk_params=rp_bear)
+
+        assert sig_bear.direction == "buy_call", (
+            f"Call in bear market with sufficient score should pass Gate D; "
+            f"got '{sig_bear.direction}' (score={sig_bear.signal_score}, "
+            f"min_score={min_score_for_test}, skip_reason={sig_bear.skip_reason})"
+        )
