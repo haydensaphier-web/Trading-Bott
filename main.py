@@ -90,7 +90,7 @@ _deferred_entries: dict = {}  # ticker → DeferredEntry
 
 # Accelerated stop state — tracks consecutive below-threshold checks per symbol
 _at_risk_hit: dict[str, int] = {}
-_ACCEL_STOP_THRESHOLD = -0.08   # 8% down triggers monitoring
+_ACCEL_STOP_THRESHOLD = -0.15   # 15% down triggers monitoring
 _ACCEL_STOP_CONFIRM   = 2       # 2 consecutive 2-min checks → fire soft stop
 
 # Pre-market context — built at 9:15, injected into all market-hours scans
@@ -746,18 +746,18 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False, recommend_
     gated = []
     for d, r in candidates:
         score = d.bull_bear_score
-        if d.action == "buy_call" and score < 0.58:
+        if d.action == "buy_call" and score < 0.55:
             logger.info(
-                f"[Main] Conviction gate: {d.ticker} buy_call score={score:.4f} < 0.58 — blocking"
+                f"[Main] Conviction gate: {d.ticker} buy_call score={score:.4f} < 0.55 — blocking"
             )
             r.success = False
-            r.rejection_reason = f"Conviction gate: score={score:.4f} below 0.58 call threshold"
-        elif d.action == "buy_put" and score > 0.42:
+            r.rejection_reason = f"Conviction gate: score={score:.4f} below 0.55 call threshold"
+        elif d.action == "buy_put" and score > 0.45:
             logger.info(
-                f"[Main] Conviction gate: {d.ticker} buy_put score={score:.4f} > 0.42 — blocking"
+                f"[Main] Conviction gate: {d.ticker} buy_put score={score:.4f} > 0.45 — blocking"
             )
             r.success = False
-            r.rejection_reason = f"Conviction gate: score={score:.4f} above 0.42 put threshold"
+            r.rejection_reason = f"Conviction gate: score={score:.4f} above 0.45 put threshold"
         else:
             gated.append((d, r))
     candidates = gated
@@ -790,8 +790,8 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False, recommend_
                 # but re-confirm here in case score was mutated before research.
                 score = decision.bull_bear_score
                 gate_fail = (
-                    (decision.action == "buy_call" and score < 0.58) or
-                    (decision.action == "buy_put" and score > 0.42)
+                    (decision.action == "buy_call" and score < 0.55) or
+                    (decision.action == "buy_put" and score > 0.45)
                 )
                 if gate_fail:
                     result.success = False
@@ -922,6 +922,7 @@ async def run_scan(dry_run: bool = False, opening_scan: bool = False, recommend_
                     quant_signal=scan_result.quant_signals.get(result.ticker),
                     order_id=result.order_id,
                     submitted_at=_dt.now(ET).isoformat(),
+                    pdf_result=decision.pdf_result,
                 )
         elif result.success and not is_winner:
             # Runner-up — was valid but not selected

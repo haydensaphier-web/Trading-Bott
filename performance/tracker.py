@@ -244,6 +244,7 @@ class PerformanceTracker:
         quant_signal=None,
         order_id: str | None = None,
         submitted_at: str | None = None,
+        pdf_result: dict | None = None,
     ):
         """Save a newly opened trade with its agent signals."""
         closed_count = sum(1 for t in self._trades if t["closed"])
@@ -264,6 +265,7 @@ class PerformanceTracker:
             "signals":       signals,
             "bull_bear_score": bull_bear_score,
             "quant":         _serialize_quant_signal(quant_signal),
+            "pdf":           pdf_result,
             "closed":        False,
             "order_id":      order_id,
             "submitted_at":  submitted_at if submitted_at else (datetime.now(ET).isoformat() if order_id else None),
@@ -349,6 +351,7 @@ class PerformanceTracker:
         )
         self._update_weights(trade)
         self._run_stat_engine_if_ready()
+        self._update_pdf_calibration(trade, outcome)
 
         # ── Pattern memory outcome recording ──────────────────────────────────────
         if self._pattern_memory is not None:
@@ -1115,6 +1118,67 @@ class PerformanceTracker:
             except Exception:
                 pass
         return default
+
+    _PDF_CAL_FILE = os.path.join(os.path.dirname(__file__), "pdf_calibration.json")
+    _CAL_MIN_SAMPLES = 10
+
+    def _update_pdf_calibration(self, trade: dict, outcome: str) -> None:
+        """
+        Update pdf_calibration.json with the closed trade.
+        Buckets by predicted_pop band × penalty flags.
+        """
+        pdf = trade.get("pdf")
+        if not pdf or not pdf.get("valid"):
+            return
+
+        quant = trade.get("quant") or {}
+        pop   = pdf.get("pop")
+        if pop is None:
+            return
+
+        # Bucket by POP band
+        if   pop < 0.30: band = "pop_<0.30"
+        elif pop < 0.40: band = "pop_0.30-0.40"
+        elif pop < 0.50: band = "pop_0.40-0.50"
+        elif pop < 0.60: band = "pop_0.50-0.60"
+        else:            band = "pop_0.60+"
+
+        adx_pen    = quant.get("adx_penalty", False)
+        iv_pen     = quant.get("iv_rv_penalty", False)
+        ema_pen    = quant.get("ema200_penalty", False)
+        bucket_key = f"{band}|adx={adx_pen}|iv_rv={iv_pen}|ema200={ema_pen}"
+
+        try:
+            try:
+                with open(self._PDF_CAL_FILE) as f:
+                    cal = json.load(f)
+            except (FileNotFoundError, json.JSONDecodeError):
+                cal = {"buckets": {}, "last_updated": ""}
+
+            b = cal["buckets"].setdefault(bucket_key, {
+                "trades": 0, "wins": 0, "win_rate": None,
+                "avg_pnl": None, "avg_ev_ratio": None,
+                "pnl_sum": 0.0, "ev_sum": 0.0,
+                "insufficient_data": True,
+            })
+            b["trades"] += 1
+            if outcome == "win":
+                b["wins"] += 1
+            pnl = trade.get("pnl_pct") or 0.0
+            b["pnl_sum"]  = round(b.get("pnl_sum", 0.0) + pnl, 4)
+            b["ev_sum"]   = round(b.get("ev_sum",  0.0) + (pdf.get("ev_ratio") or 0.0), 4)
+
+            if b["trades"] >= self._CAL_MIN_SAMPLES:
+                b["insufficient_data"] = False
+                b["win_rate"]    = round(b["wins"] / b["trades"], 4)
+                b["avg_pnl"]     = round(b["pnl_sum"] / b["trades"], 4)
+                b["avg_ev_ratio"]= round(b["ev_sum"]  / b["trades"], 4)
+
+            cal["last_updated"] = date.today().isoformat()
+            with open(self._PDF_CAL_FILE, "w") as f:
+                json.dump(cal, f, indent=2)
+        except Exception as exc:
+            logger.warning(f"[Tracker] pdf_calibration update failed: {exc}")
 
     @staticmethod
     def _save_json(path: str, data):
