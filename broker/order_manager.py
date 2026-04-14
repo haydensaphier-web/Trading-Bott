@@ -20,6 +20,22 @@ class TradeDecision(BaseModel):
     bull_bear_score: float = 0.5   # 0.00=max bearish | 0.50=neutral | 1.00=max bullish
     score_summary: str = ""        # 1-2 sentence LLM explanation of the score
     signals: dict = {}             # raw agent signals at decision time (for tracker)
+    pdf_result: Optional[dict] = None   # serialised PDFResult dict; avoids circular import
+
+
+def serialise_pdf_result(pdf_result) -> Optional[dict]:
+    """Convert PDFResult dataclass to a plain dict for TradeDecision.pdf_result."""
+    if pdf_result is None or not pdf_result.valid:
+        return None
+    return {
+        "valid":          pdf_result.valid,
+        "model":          pdf_result.model,
+        "pop":            pdf_result.pop,
+        "ev_ratio":       pdf_result.ev_ratio,
+        "skew_ratio":     pdf_result.skew_ratio,
+        "pdf_edge_score": pdf_result.pdf_edge_score,
+        "model_warn":     pdf_result.model_warn,
+    }
 
 
 class OrderManager:
