@@ -111,6 +111,9 @@ class Orchestrator:
         self._earnings_cache_date: str = ""
         self._full_signal_cache: dict[str, QuantSignal] = {}  # A3: full QuantSignal per ticker
         self._ohlcv_cache: dict = {}       # TabPFN: reuse bars fetched in analyze_ticker
+        from agents.pdf_pricer import PDFPricerAgent
+        self._pdf_pricer = PDFPricerAgent()
+        self._pdf_result_cache: dict = {}  # ticker → PDFResult
         self._pattern_memory = pattern_memory  # PatternMemory | None
 
     # ── Public API ────────────────────────────────────────────────────────────
@@ -186,6 +189,62 @@ class Orchestrator:
         if signal.direction in ("buy_call", "buy_put"):
             self._full_signal_cache[ticker] = signal
 
+        # ── PDF Pricer: runs when gates A-C pass (direction determined or rescuable) ──
+        from agents.pdf_pricer import PDFResult as _PDFResult
+        pdf_result = _PDFResult(valid=False, model="fallback")
+
+        gates_abc = signal.trend_gate and signal.volatility_gate and signal.momentum_gate
+        if gates_abc:
+            atm_info = self._get_atm_contract_info(
+                chain if chain is not None else _empty_chain(),
+                current,
+            )
+            if atm_info is not None:
+                atm_strike, atm_premium, atm_dte = atm_info
+                _direction = (
+                    signal.direction if signal.direction in ("buy_call", "buy_put")
+                    else ("buy_call" if (signal.di_plus or 0) >= (signal.di_minus or 0) else "buy_put")
+                )
+                pdf_result = self._pdf_pricer.price(
+                    chain if chain is not None else _empty_chain(),
+                    current,
+                    _direction,
+                    atm_dte,
+                    atm_strike,
+                    atm_premium,
+                )
+
+            # If Gate D failed but PDF edge would rescue it, re-run QuantSignal
+            if (
+                not signal.signal_score_gate
+                and pdf_result.valid
+                and pdf_result.pdf_edge_score > 0
+            ):
+                signal = self._quant.run(
+                    ticker=ticker,
+                    ohlcv=ohlcv,
+                    options_chain=chain if chain is not None else _empty_chain(),
+                    spy_trend=self._spy_ema200_trend,
+                    regime=regime,
+                    sector=self._sector_label,
+                    scan_time=self.scan_time,
+                    risk_params=risk_params,
+                    sector_etf_ohlcv=sector_etf_ohlcv,
+                    intraday_bars=intraday,
+                    days_to_earnings=days_to_earn,
+                    breadth_weak=self._breadth_weak,
+                    regime_obj=self._regime_obj,
+                    pdf_edge_score=pdf_result.pdf_edge_score,
+                )
+
+        # Attach PDF fields to signal
+        signal.pop            = pdf_result.pop
+        signal.ev_ratio       = pdf_result.ev_ratio
+        signal.skew_ratio     = pdf_result.skew_ratio
+        signal.pdf_edge_score = pdf_result.pdf_edge_score
+        signal.pdf_valid      = pdf_result.valid
+        self._pdf_result_cache[ticker] = pdf_result
+
         # Build TradeDecision
         if signal.direction in ("buy_call", "buy_put"):
             iv_str = f"{signal.iv_rv_ratio:.2f}" if signal.iv_rv_ratio is not None else "n/a"
@@ -233,6 +292,9 @@ class Orchestrator:
                 ticker=ticker,
                 reasoning=signal.skip_reason,
             )
+
+        from broker.order_manager import serialise_pdf_result
+        decision.pdf_result = serialise_pdf_result(pdf_result)
 
         self._cache[ticker] = (now, decision)
         return decision
@@ -459,6 +521,47 @@ class Orchestrator:
             f"{sum(1 for v in cache.values() if v is not None)} with upcoming dates"
         )
 
+    @staticmethod
+    def _get_atm_contract_info(
+        chain: "pd.DataFrame",
+        current_price: float,
+    ) -> "Optional[tuple[float, float, int]]":
+        """
+        Return (strike, premium_dollars, dte) for the closest-to-ATM contract
+        with a valid mid price and DTE, or None if chain is unusable.
+        premium_dollars = mid × 100 (per contract).
+        """
+        if chain is None or chain.empty:
+            return None
+        required = {"strike", "iv", "bid", "ask"}
+        if not required.issubset(chain.columns):
+            return None
+        valid = chain[
+            chain["iv"].notna() &
+            chain["bid"].notna() &
+            chain["ask"].notna()
+        ].copy()
+        if valid.empty:
+            return None
+        valid["_dist"] = (valid["strike"] - current_price).abs()
+        row = valid.loc[valid["_dist"].idxmin()]
+        mid     = (float(row["bid"]) + float(row["ask"])) / 2.0
+        premium = mid * 100.0
+        if premium <= 0:
+            return None
+        dte = 14
+        if "expiration" in row.index and row["expiration"] is not None:
+            try:
+                from datetime import date as _date
+                exp = row["expiration"]
+                if hasattr(exp, "toordinal"):
+                    dte = max((exp - _date.today()).days, 1)
+            except Exception:
+                pass
+        elif "dte" in row.index and row["dte"] is not None:
+            dte = max(int(row["dte"]), 1)
+        return float(row["strike"]), premium, dte
+
     def _get_sector_etf_ohlcv(self, ticker: str) -> Optional[object]:
         """Return the pre-fetched ETF OHLCV DataFrame for ticker's sector, or None."""
         sector = TICKER_SECTOR_MAP.get(ticker)
@@ -634,6 +737,10 @@ def _build_signal_log_entry(signal, scan_time: str, regime: str) -> dict:
         "adx":          signal.adx,
         "roc_5d":       signal.roc_5d,
         "volume_ratio": getattr(signal, "volume_ratio", None),
+        # Soft gate penalties (for win-rate-by-gate analysis)
+        "adx_penalty":          getattr(signal, "adx_penalty", False),
+        "iv_rv_penalty":        getattr(signal, "iv_rv_penalty", False),
+        "ema200_penalty":       getattr(signal, "ema200_penalty", False),
         # Gate D factor booleans (logged for post-hoc correlation analysis)
         "adx_rising":           signal.adx_rising,
         "ema_stack_aligned":    signal.ema_stack_aligned,
@@ -646,6 +753,10 @@ def _build_signal_log_entry(signal, scan_time: str, regime: str) -> dict:
         "sector_etf_aligned":   signal.sector_etf_aligned,
         "rs_divergence":        signal.rs_divergence,
         "hv_low_rank":          signal.hv_low_rank,
+        # PDF pricer fields (for calibration tracking)
+        "predicted_pop":      getattr(signal, "pop", None),
+        "predicted_ev_ratio": getattr(signal, "ev_ratio", None),
+        "pdf_valid":          getattr(signal, "pdf_valid", False),
         # Outcome (filled in retroactively by tracker after 5 days)
         "outcome_checked":      False,
         "underlying_move_5d":   None,
