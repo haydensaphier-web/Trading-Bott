@@ -125,6 +125,18 @@ class QuantSignal:
     hv_pct_rank: Optional[float] = None  # current RV percentile vs 1Y (0=cheap,100=expensive)
     hv_low_rank: bool = False            # RV in bottom 30% = cheap vol vs own history (+2 pt)
 
+    # Soft gate penalties (converted from hard blocks — for win-rate tracking)
+    adx_penalty: bool = False      # ADX below threshold — -2 score penalty applied
+    iv_rv_penalty: bool = False    # IV/RV above threshold — -2 score penalty applied
+    ema200_penalty: bool = False   # Price violated EMA200 direction — -2 score penalty applied
+
+    # PDF pricer outputs (set by orchestrator after PDFPricerAgent runs)
+    pop: Optional[float] = None            # P(in-profit at expiry)
+    ev_ratio: Optional[float] = None       # E[payoff] / premium_paid
+    skew_ratio: Optional[float] = None     # left/right tail mass ratio
+    pdf_edge_score: int = 0                # 0–4 pts contributed to Gate D
+    pdf_valid: bool = False                # True when PDFPricerAgent returned valid result
+
 
 # ── Indicator helpers ─────────────────────────────────────────────────────────
 
@@ -569,6 +581,7 @@ class QuantSignalAgent:
         days_to_earnings: Optional[int] = None,           # days until next earnings
         breadth_weak: bool = False,                        # distribution day from regime
         regime_obj=None,                                   # C1: MarketRegime instance
+        pdf_edge_score: int = 0,                           # bonus pts from PDFPricerAgent
     ) -> QuantSignal:
         """
         Run all three gates and return a QuantSignal.
@@ -697,12 +710,20 @@ class QuantSignalAgent:
         volatility_gate = False
         momentum_gate = False
 
-        # ADX must be valid and above threshold
+        # Determine direction from DI — ADX below threshold is a soft penalty, not a hard block
+        adx_below_threshold = False
+        ema200_violated = False
         if adx_v is None or dip_v is None or dim_v is None:
             skip_reason = "ADX unavailable (insufficient data)"
-        elif adx_v < adx_thr:
-            skip_reason = f"ADX={adx_v:.1f} < {adx_thr} (ranging market — skip)"
         else:
+            # Flag low ADX for scoring penalty (ranging market = weaker setup)
+            if adx_v < adx_thr:
+                adx_below_threshold = True
+                logger.debug(
+                    f"[QuantSignal] {ticker}: ADX={adx_v:.1f} < {adx_thr} "
+                    f"(ranging — -2 score penalty)"
+                )
+
             # Direction from DI
             if dip_v > dim_v:
                 di_direction = "buy_call"
@@ -713,36 +734,46 @@ class QuantSignalAgent:
                 skip_reason = "DI+ == DI- (no clear direction)"
 
             if di_direction != "skip":
-                # EMA200 hard filter
                 if np.isnan(ema200):
                     skip_reason = "EMA200 unavailable (need 200+ bars)"
-                elif di_direction == "buy_call" and current < ema200:
-                    skip_reason = f"CALL blocked: price ${current:.2f} < EMA200 ${ema200:.2f}"
-                elif di_direction == "buy_put" and current > ema200:
-                    skip_reason = f"PUT blocked: price ${current:.2f} > EMA200 ${ema200:.2f}"
                 else:
+                    # EMA200 is now a soft penalty instead of a hard block
+                    if di_direction == "buy_call" and current < ema200:
+                        ema200_violated = True
+                        logger.debug(
+                            f"[QuantSignal] {ticker}: CALL below EMA200 ${ema200:.2f} "
+                            f"— -2 score penalty"
+                        )
+                    elif di_direction == "buy_put" and current > ema200:
+                        ema200_violated = True
+                        logger.debug(
+                            f"[QuantSignal] {ticker}: PUT above EMA200 ${ema200:.2f} "
+                            f"— -2 score penalty"
+                        )
                     direction = di_direction
                     trend_gate = True
 
         # ── Gate A: Volatility Edge ───────────────────────────────────────────
         # Threshold ≥ 99 is a sentinel used by the backtester to bypass this
         # gate when no historical options chain is available.
+        # IV/RV above threshold is now a soft penalty (-2 score) rather than a
+        # hard block — expensive vol is a headwind, not a disqualifier.
         _vol_gate_bypassed = iv_rv_thr >= 99.0
+        iv_rv_expensive = False
         if trend_gate:
             if _vol_gate_bypassed:
                 volatility_gate = True   # bypass — backtester / no-IV mode
             elif iv_rv_v is None:
-                # No IV data — can't verify vol edge. Fail gate.
-                volatility_gate = False
-                if not skip_reason:
-                    skip_reason = "No IV data — cannot verify volatility edge"
-                direction = "skip"
-                trend_gate = False  # no point — A failed
+                # No IV data — allow through without penalty (can't verify)
+                volatility_gate = True
             elif iv_rv_v >= iv_rv_thr:
-                volatility_gate = False
-                skip_reason = f"IV/RV={iv_rv_v:.2f} ≥ {iv_rv_thr} (expensive vol — no edge)"
-                direction = "skip"
-                trend_gate = False
+                # Expensive vol — apply score penalty but don't block
+                iv_rv_expensive = True
+                volatility_gate = True
+                logger.debug(
+                    f"[QuantSignal] {ticker}: IV/RV={iv_rv_v:.2f} ≥ {iv_rv_thr} "
+                    f"(expensive vol — -2 score penalty)"
+                )
             else:
                 volatility_gate = True
 
@@ -775,7 +806,7 @@ class QuantSignalAgent:
 
         # ── Gate D: Signal Stack Score ────────────────────────────────────────
         # Computed only when base gates pass. Requires min_signal_score to trade.
-        min_score = int(rp.get("min_signal_score", 4))
+        min_score = int(rp.get("min_signal_score", 3))
         score = 0
         score_gate = False
         adx_slope_v, adx_rising_v = None, False
@@ -931,6 +962,17 @@ class QuantSignalAgent:
                 )
                 score += ts_delta
 
+            # Soft gate penalties (converted from hard blocks)
+            if adx_below_threshold:
+                score -= 2   # ranging market — weaker directional setup
+            if ema200_violated:
+                score -= 2   # counter-trend vs macro — weaker conviction
+            if iv_rv_expensive:
+                score -= 2   # expensive vol — reduced edge on premium
+
+            # PDF edge: expected-value-derived bonus from PDFPricerAgent
+            score += pdf_edge_score
+
             # Gate D: enforce min_signal_score — trades require confirming factors.
             score_gate = score >= min_score
             if not score_gate:
@@ -985,7 +1027,7 @@ class QuantSignalAgent:
             # Signal Stack (Gate D)
             signal_score=score,
             signal_score_gate=score_gate,
-            min_signal_score=int(rp.get("min_signal_score", 4)),
+            min_signal_score=int(rp.get("min_signal_score", 3)),
             adx_rising=adx_rising_v,
             adx_slope=adx_slope_v,
             ema_stack_aligned=ema_stack_v,
@@ -1012,6 +1054,9 @@ class QuantSignalAgent:
             breadth_weak=breadth_weak,
             hv_pct_rank=hv_rank_v,
             hv_low_rank=hv_low_v,
+            adx_penalty=adx_below_threshold,
+            iv_rv_penalty=iv_rv_expensive,
+            ema200_penalty=ema200_violated,
         )
 
         if all_gates:
