@@ -112,7 +112,7 @@ class PDFPricerAgent:
                 smile_delta  = iv_at_grid - atm_iv
                 adjustment   = np.exp(smile_delta * np.sqrt(T))
                 pdf_adjusted = pdf * adjustment
-                total        = np.trapz(pdf_adjusted, K_grid)
+                total        = np.trapezoid(pdf_adjusted, K_grid)
                 if total > 1e-12:
                     pdf   = pdf_adjusted / total
                     model = "hybrid"
@@ -127,7 +127,7 @@ class PDFPricerAgent:
         ev_ratio = None
         if premium_paid > 0:
             payoff     = _compute_payoff(K_grid, strike, direction)
-            exp_payoff = float(np.trapz(payoff * pdf, K_grid))
+            exp_payoff = float(np.trapezoid(payoff * pdf, K_grid))
             premium_ps = premium_paid / 100.0   # per-share (100 shares per contract)
             ev_ratio   = max(exp_payoff / premium_ps, 0.0)
 
@@ -193,7 +193,7 @@ def _lognormal_pdf(K_grid: np.ndarray, S0: float, sigma_T: float) -> np.ndarray:
     raw  = np.exp(-((logK - mu) ** 2) / (2 * sigma_T ** 2)) / (
         K_grid * sigma_T * np.sqrt(2 * np.pi)
     )
-    total = np.trapz(raw, K_grid)
+    total = np.trapezoid(raw, K_grid)
     return raw / total if total > 1e-12 else raw
 
 
@@ -206,7 +206,7 @@ def _compute_pop(
     mask = K_grid > strike if direction == "buy_call" else K_grid < strike
     if not mask.any():
         return 0.0
-    return float(np.clip(np.trapz(pdf[mask], K_grid[mask]), 0.0, 1.0))
+    return float(np.clip(np.trapezoid(pdf[mask], K_grid[mask]), 0.0, 1.0))
 
 
 def _compute_payoff(
@@ -230,6 +230,6 @@ def _compute_skew_ratio(
     right_bound = S0 * np.exp( sigma_T)
     left_mask   = K_grid < left_bound
     right_mask  = K_grid > right_bound
-    left_mass   = float(np.trapz(pdf[left_mask], K_grid[left_mask])) if left_mask.any()  else 0.0
-    right_mass  = float(np.trapz(pdf[right_mask], K_grid[right_mask])) if right_mask.any() else 0.0
+    left_mass   = float(np.trapezoid(pdf[left_mask], K_grid[left_mask])) if left_mask.any()  else 0.0
+    right_mass  = float(np.trapezoid(pdf[right_mask], K_grid[right_mask])) if right_mask.any() else 0.0
     return left_mass / right_mass if right_mass > 1e-10 else 1.0
