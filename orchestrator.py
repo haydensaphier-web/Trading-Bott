@@ -58,6 +58,7 @@ class ScanResult:
         self.signals: dict[str, QuantSignal] = {}    # ticker → QuantSignal
         self.quant_signals: dict[str, QuantSignal] = {}  # A3: full QuantSignal for trade record enrichment
         self.tabpfn_predictions: dict[str, dict] = {}    # ticker → TabPFN prediction dict (shadow)
+        self.jepa_predictions: dict[str, dict] = {}      # ticker → JEPA prediction dict (shadow)
         self.skipped: list[dict] = []                # [{ticker, reason}]
         self.placed: int = 0
         self.scan_time: str = ""
@@ -115,6 +116,10 @@ class Orchestrator:
         self._pdf_pricer = PDFPricerAgent()
         self._pdf_result_cache: dict = {}  # ticker → PDFResult
         self._pattern_memory = pattern_memory  # PatternMemory | None
+        from agents.jepa_agent import JEPAPredictiveAgent as _JEPAAgent
+        from agents.jepa.features import extract_features as _jepa_extract
+        self._jepa_agent = _JEPAAgent()
+        self._jepa_extract = _jepa_extract
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -397,6 +402,9 @@ class Orchestrator:
         # ── TabPFN shadow predictions (non-blocking, 10s timeout) ──────────────
         await self._run_tabpfn_predictions(candidates, result, scan_time)
 
+        # ── JEPA shadow predictions (non-blocking, 6s timeout) ─────────────────
+        await self._run_jepa_predictions(candidates, result, scan_time)
+
         # Sector concentration guard (max MAX_SECTOR_POSITIONS per sector)
         candidates = self._apply_sector_cap(candidates)
 
@@ -677,6 +685,73 @@ class Orchestrator:
                     f"5d={pred.get('tabpfn_5d_dir_prob', 'n/a')}"
                 )
 
+    async def _run_jepa_predictions(
+        self,
+        candidates: list,
+        result: "ScanResult",
+        scan_time: str,
+    ) -> None:
+        """
+        Shadow JEPA world model predictions — zero influence on trade decisions.
+        Results stored in result.jepa_predictions[ticker] and appended to
+        performance/jepa_log.jsonl for calibration tracking.
+        """
+        async def _predict_one(ticker: str, signal) -> tuple[str, dict]:
+            ohlcv = self._ohlcv_cache.get(ticker)
+            if ohlcv is None:
+                return ticker, {"jepa_valid": False, "jepa_skip_reason": "no_ohlcv_cache"}
+            try:
+                fv = await asyncio.to_thread(
+                    self._jepa_extract,
+                    ohlcv,
+                    signal.iv_rank if signal else None,
+                    signal.iv_rv_ratio if signal else None,
+                    signal.iv if signal else None,
+                    signal.pc_oi_ratio if signal else None,
+                    signal.adx if signal else None,
+                    signal.di_plus if signal else None,
+                    signal.di_minus if signal else None,
+                )
+                di_spread = (
+                    ((signal.di_plus or 25.0) - (signal.di_minus or 25.0)) / 100.0
+                    if signal else 0.0
+                )
+                jepa_result = await asyncio.to_thread(
+                    self._jepa_agent.predict,
+                    fv,
+                    signal.iv_rank or 50.0 if signal else 50.0,
+                    signal.iv_rv_ratio or 1.0 if signal else 1.0,
+                    signal.adx or 25.0 if signal else 25.0,
+                    di_spread,
+                )
+            except Exception as e:
+                return ticker, {"jepa_valid": False, "jepa_skip_reason": str(e)}
+            return ticker, jepa_result.to_dict()
+
+        tasks = [
+            asyncio.wait_for(_predict_one(dec.ticker, sig), timeout=6.0)
+            for dec, sig in candidates
+        ]
+        items = await asyncio.gather(*tasks, return_exceptions=True)
+
+        log_entries = []
+        for item in items:
+            if isinstance(item, Exception):
+                continue
+            ticker, jepa_dict = item
+            result.jepa_predictions[ticker] = jepa_dict
+            if jepa_dict.get("jepa_valid"):
+                logger.debug(
+                    "[JEPA] %s: cvar_1d=%.4f p_win_1d=%.3f",
+                    ticker,
+                    jepa_dict.get("jepa_cvar_5_1d", 0.0),
+                    jepa_dict.get("jepa_p_win_1d", 0.5),
+                )
+            log_entries.append({"ts": scan_time, "ticker": ticker, **jepa_dict})
+
+        if log_entries:
+            _append_jepa_log(log_entries)
+
     def _apply_sector_cap(
         self, candidates: list[tuple[TradeDecision, QuantSignal]]
     ) -> list[tuple[TradeDecision, QuantSignal]]:
@@ -781,3 +856,16 @@ def _append_signal_log(entries: list[dict]) -> None:
         _os.replace(tmp, _SIGNAL_LOG_PATH)
     except Exception:
         pass  # signal log is non-critical — never crash the scan
+
+
+_JEPA_LOG_PATH = os.path.join(os.path.dirname(__file__), "performance", "jepa_log.jsonl")
+
+
+def _append_jepa_log(entries: list[dict]) -> None:
+    """Append JEPA shadow predictions to performance/jepa_log.jsonl."""
+    try:
+        with open(_JEPA_LOG_PATH, "a") as f:
+            for e in entries:
+                f.write(_json.dumps(e, default=str) + "\n")
+    except Exception:
+        pass  # non-critical
