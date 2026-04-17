@@ -1529,6 +1529,15 @@ async def main():
         await run_scan(dry_run=True, recommend_mode=True, min_dte=args.min_dte)
         return
 
+    # Start JEPA inference server in background (optional — bot runs fine without it)
+    _jepa_start = os.path.join(os.path.dirname(__file__), "agents", "jepa", "start_server.sh")
+    if os.path.exists(_jepa_start):
+        try:
+            import subprocess as _sp
+            _sp.run(["bash", _jepa_start], capture_output=True, timeout=10)
+        except Exception:
+            pass
+
     reconcile_open_trades()
     if args.once:
         await run_scan(dry_run=args.dry_run, opening_scan=True)
